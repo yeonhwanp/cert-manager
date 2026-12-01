@@ -26,6 +26,7 @@ import (
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
 	"github.com/cert-manager/cert-manager/internal/apis/config/shared"
+	"github.com/cert-manager/cert-manager/internal/kube"
 	cmscheme "github.com/cert-manager/cert-manager/pkg/client/clientset/versioned/scheme"
 	"github.com/cert-manager/cert-manager/pkg/controller/cainjector"
 	logf "github.com/cert-manager/cert-manager/pkg/logs"
@@ -67,6 +68,11 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
 	restConfig := util.RestConfigWithUserAgent(ctrl.GetConfigOrDie(), "cainjector")
+	// controller-runtime disables client-side rate limiting by default.
+	// Apply cert-manager's rate limits, shared by the manager's clients.
+	if err := kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
+		return err
+	}
 
 	var defaultNamespaces map[string]cache.Config
 	if opts.Namespace != "" {
@@ -146,6 +152,9 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 			RenewDeadline:                 &opts.LeaderElectionConfig.RenewDeadline,
 			RetryPeriod:                   &opts.LeaderElectionConfig.RetryPeriod,
 			Metrics:                       *metricsServerOptions,
+			// Reconciler traffic must not delay lease renewal, so leader
+			// election is not rate limited on the client side.
+			LeaderElectionConfig: kube.WithoutRateLimiter(restConfig),
 		})
 	if err != nil {
 		return fmt.Errorf("error creating manager: %v", err)

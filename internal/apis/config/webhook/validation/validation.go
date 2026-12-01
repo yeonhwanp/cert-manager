@@ -37,6 +37,8 @@ func ValidateWebhookConfiguration(cfg *config.WebhookConfiguration, fldPath *fie
 		allErrors = append(allErrors, field.Invalid(fldPath.Child("securePort"), cfg.SecurePort, "must be a valid port number"))
 	}
 
+	allErrors = append(allErrors, sharedvalidation.ValidateKubernetesAPIRateLimits(cfg.KubernetesAPIQPS, cfg.KubernetesAPIBurst, fldPath)...)
+
 	allErrors = append(allErrors, validatePEMSizeLimitsConfig(&cfg.PEMSizeLimitsConfig, fldPath.Child("pemSizeLimitsConfig"))...)
 
 	return allErrors

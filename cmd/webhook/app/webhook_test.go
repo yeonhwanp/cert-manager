@@ -179,6 +179,43 @@ logging:
 				cc.Logging.Format = "text"
 			}),
 		},
+		{
+			yaml: `
+apiVersion: webhook.config.cert-manager.io/v1alpha1
+kind: WebhookConfiguration
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.WebhookConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: `
+apiVersion: webhook.config.cert-manager.io/v1alpha1
+kind: WebhookConfiguration
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=-1", "--kube-api-burst=-1"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.WebhookConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(-1))
+				cc.KubernetesAPIBurst = new(int32(-1))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=20"}
+			},
+			expError: true,
+		},
 	}
 
 	for i, tc := range tests {
