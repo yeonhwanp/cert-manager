@@ -20,10 +20,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	flowcontrolapi "k8s.io/api/flowcontrol/v1"
@@ -148,6 +151,51 @@ func TestConfigureRateLimits(t *testing.T) {
 				assert.Nil(t, restConfig.RateLimiter)
 			}
 			assert.Equal(t, tc.expectedProbes, probes.Load())
+		})
+	}
+}
+
+func TestConfigureRateLimitsWarnsAboutLowQPS(t *testing.T) {
+	tests := []struct {
+		name          string
+		qps           float32
+		burst         int32
+		expectWarning bool
+	}{
+		{
+			name:          "QPS below the client-go default",
+			qps:           2,
+			burst:         2,
+			expectWarning: true,
+		},
+		{
+			name:  "QPS at the client-go default",
+			qps:   5,
+			burst: 10,
+		},
+		{
+			name:  "unlimited",
+			qps:   -1,
+			burst: -1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logLines []string
+			log := funcr.New(func(prefix, args string) {
+				logLines = append(logLines, args)
+			}, funcr.Options{Verbosity: 1})
+			ctx := logr.NewContext(t.Context(), log)
+
+			err := ConfigureRateLimits(ctx, &rest.Config{Host: "https://unused.example"}, &tc.qps, &tc.burst)
+			require.NoError(t, err)
+
+			const warning = "Kubernetes API QPS is configured below the client-go default"
+			if tc.expectWarning {
+				assert.Contains(t, strings.Join(logLines, "\n"), warning)
+			} else {
+				assert.NotContains(t, strings.Join(logLines, "\n"), warning)
+			}
 		})
 	}
 }

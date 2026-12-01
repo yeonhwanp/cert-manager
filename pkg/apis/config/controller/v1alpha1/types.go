@@ -43,6 +43,8 @@ type ControllerConfiguration struct {
 	// Fairness enabled, and is otherwise 20 QPS with a burst of 50.
 	// If set, it must be -1, which disables client-side rate limiting, or at
 	// least 1, and kubernetesAPIBurst must also be set.
+	// Leader election is not rate limited on the client side, and event
+	// recording has a separate limit of the same size.
 	// TODO: floats are not recommended. Maybe we should use resource.Quantity? https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/quantity/
 	KubernetesAPIQPS *float32 `json:"kubernetesAPIQPS,omitempty"`
 

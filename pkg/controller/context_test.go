@@ -109,10 +109,16 @@ func Test_ContextFactory_separateRateLimiters(t *testing.T) {
 	reconcilerLimiter := ctx.Client.CoreV1().RESTClient().GetRateLimiter()
 	require.NotNil(t, reconcilerLimiter)
 
-	// Event recording has its own rate limiter, shared by all event sinks.
-	require.NotNil(t, ctxFactory.eventsRestConfig.RateLimiter)
-	assert.NotSame(t, reconcilerLimiter, ctxFactory.eventsRestConfig.RateLimiter)
-	assert.Equal(t, float32(10), ctxFactory.eventsRestConfig.RateLimiter.QPS())
+	// Event recording has its own rate limiter, shared by all events clients.
+	eventsClient1, err := ctxFactory.eventsClient("test-1")
+	require.NoError(t, err)
+	eventsClient2, err := ctxFactory.eventsClient("test-2")
+	require.NoError(t, err)
+	eventsLimiter := eventsClient1.RESTClient().GetRateLimiter()
+	require.NotNil(t, eventsLimiter)
+	assert.NotSame(t, reconcilerLimiter, eventsLimiter)
+	assert.Same(t, eventsLimiter, eventsClient2.RESTClient().GetRateLimiter())
+	assert.Equal(t, float32(10), eventsLimiter.QPS())
 
 	// Leader election is not rate limited on the client side.
 	leaderElectionClient, err := ctxFactory.LeaderElectionClient()

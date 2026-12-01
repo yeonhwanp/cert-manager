@@ -372,7 +372,7 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 		return nil, err
 	}
 
-	eventsClient, err := clientv1.NewForConfig(util.RestConfigWithUserAgent(c.eventsRestConfig, component...))
+	eventsClient, err := c.eventsClient(component...)
 	if err != nil {
 		return nil, fmt.Errorf("error creating events client: %w", err)
 	}
@@ -397,6 +397,12 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 	ctx.Recorder = recorder
 
 	return &ctx, nil
+}
+
+// eventsClient builds a client for recording events. All events clients share
+// a client-side rate limiter that is separate from the reconcilers' limiter.
+func (c *ContextFactory) eventsClient(component ...string) (clientv1.CoreV1Interface, error) {
+	return clientv1.NewForConfig(util.RestConfigWithUserAgent(c.eventsRestConfig, component...))
 }
 
 // LeaderElectionClient builds a Kubernetes client for leader election.

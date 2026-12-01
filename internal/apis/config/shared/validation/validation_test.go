@@ -17,9 +17,11 @@ limitations under the License.
 package validation
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/cert-manager/cert-manager/internal/apis/config/shared"
@@ -273,4 +275,13 @@ func TestValidateKubernetesAPIRateLimits(t *testing.T) {
 			assert.Equal(t, tt.errs, errList)
 		})
 	}
+}
+
+func TestValidateKubernetesAPIRateLimitsRejectsNaN(t *testing.T) {
+	errList := ValidateKubernetesAPIRateLimits(new(float32(math.NaN())), new(int32(1)), nil)
+
+	require.Len(t, errList, 1)
+	assert.Equal(t, field.ErrorTypeInvalid, errList[0].Type)
+	assert.Equal(t, "kubernetesAPIQPS", errList[0].Field)
+	assert.Equal(t, "must be -1 or greater than or equal to 1", errList[0].Detail)
 }

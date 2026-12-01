@@ -32,7 +32,8 @@ func AddKubernetesAPIRateLimitFlags(fs *pflag.FlagSet, qps **float32, burst **in
 		"If --kube-api-qps and --kube-api-burst are both omitted, client-side rate limiting is disabled "+
 		"when the apiserver has API Priority and Fairness enabled, and is otherwise 20 QPS with a burst of 50. "+
 		"If set, it must be -1, which disables client-side rate limiting, or at least 1, "+
-		"and --kube-api-burst must also be set.")
+		"and --kube-api-burst must also be set. "+
+		"Leader election and event recording do not count towards this limit.")
 	fs.Var(&optionalInt32Value{target: burst}, "kube-api-burst", ""+
 		"The maximum burst of requests to the Kubernetes apiserver. "+
 		"If set, it must be at least --kube-api-qps, or -1 if --kube-api-qps is -1, "+
