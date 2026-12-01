@@ -54,10 +54,8 @@ import (
 )
 
 var (
-	defaultAPIServerHost              = ""
-	defaultKubeconfig                 = ""
-	defaultKubernetesAPIQPS   float32 = 20
-	defaultKubernetesAPIBurst int32   = 50
+	defaultAPIServerHost = ""
+	defaultKubeconfig    = ""
 
 	defaultClusterResourceNamespace = "kube-system"
 	defaultNamespace                = ""
@@ -202,14 +200,6 @@ func SetDefaults_ControllerConfiguration(obj *v1alpha1.ControllerConfiguration) 
 
 	if obj.KubeConfig == "" {
 		obj.KubeConfig = defaultKubeconfig
-	}
-
-	if obj.KubernetesAPIQPS == nil {
-		obj.KubernetesAPIQPS = &defaultKubernetesAPIQPS
-	}
-
-	if obj.KubernetesAPIBurst == nil {
-		obj.KubernetesAPIBurst = &defaultKubernetesAPIBurst
 	}
 
 	if obj.Namespace == "" {

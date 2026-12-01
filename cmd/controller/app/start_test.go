@@ -190,6 +190,68 @@ ingressShimConfig: {}
 				cc.IngressShimConfig.ExtraCertificateAnnotations = []string{"venafi.cert-manager.io/custom-fields"}
 			}),
 		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=-1", "--kube-api-burst=-1"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(-1))
+				cc.KubernetesAPIBurst = new(int32(-1))
+			}),
+		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 20
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-burst=50"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 20
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath}
+			},
+			expError: true,
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=0"}
+			},
+			expError: true,
+		},
 	}
 
 	for i, tc := range tests {

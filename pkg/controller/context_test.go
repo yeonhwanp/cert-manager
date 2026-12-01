@@ -17,22 +17,20 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	flowcontrolapi "k8s.io/api/flowcontrol/v1"
-	"k8s.io/client-go/rest"
 )
 
 func Test_NewContextFactory(t *testing.T) {
 	ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
 		APIServerHost:      "localhost:8443",
-		KubernetesAPIQPS:   10,
-		KubernetesAPIBurst: 10,
+		KubernetesAPIQPS:   new(float32(10)),
+		KubernetesAPIBurst: new(int32(10)),
 	})
 	assert.NoError(t, err)
 
@@ -46,68 +44,79 @@ func Test_NewContextFactory(t *testing.T) {
 	assert.Same(t, ctx1.RESTConfig.RateLimiter, ctx2.RESTConfig.RateLimiter)
 }
 
-func Test_isAPFEnabled(t *testing.T) {
-	testCases := []struct {
-		name            string
-		responseHeaders map[string]string
-		statusCode      int
-		expectedEnabled bool
-	}{
-		{
-			name: "APF header present indicates enabled",
-			responseHeaders: map[string]string{
-				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
-			},
-			statusCode:      http.StatusOK,
-			expectedEnabled: true,
-		},
-		{
-			name:            "no APF header indicates disabled",
-			statusCode:      http.StatusOK,
-			expectedEnabled: false,
-		},
-		{
-			name: "APF header present with non-200 status still indicates enabled",
-			responseHeaders: map[string]string{
-				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
-			},
-			statusCode:      http.StatusInternalServerError,
-			expectedEnabled: true,
-		},
-		{
-			name:            "no APF header with non-200 status indicates disabled",
-			statusCode:      http.StatusNotFound,
-			expectedEnabled: false,
-		},
-	}
+func Test_NewContextFactory_explicitRateLimitsWithAPF(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "unused-uuid")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
+	ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
+		APIServerHost:      server.URL,
+		KubernetesAPIQPS:   new(float32(7)),
+		KubernetesAPIBurst: new(int32(30)),
+	})
+	require.NoError(t, err)
 
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				assert.Equal(t, "/livez/ping", req.URL.Path)
-				assert.Equal(t, http.MethodHead, req.Method)
-				for k, v := range tc.responseHeaders {
-					w.Header().Set(k, v)
-				}
-				w.WriteHeader(tc.statusCode)
-			}))
-			defer server.Close()
+	ctx, err := ctxFactory.Build("test")
+	require.NoError(t, err)
 
-			enabled, err := isAPFEnabled(ctx, &rest.Config{Host: server.URL})
-			assert.NoError(t, err)
-			assert.Equal(t, tc.expectedEnabled, enabled)
-		})
-	}
+	assert.Equal(t, float32(7), ctx.RESTConfig.QPS)
+	assert.Equal(t, 30, ctx.RESTConfig.Burst)
+	require.NotNil(t, ctx.RESTConfig.RateLimiter)
+	assert.Equal(t, float32(7), ctx.RESTConfig.RateLimiter.QPS())
 }
 
-func Test_isAPFEnabled_invalidHost(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+func Test_NewContextFactory_unsetRateLimitsWithAPF(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "unused-uuid")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	enabled, err := isAPFEnabled(ctx, &rest.Config{Host: "://invalid"})
-	assert.Error(t, err)
-	assert.False(t, enabled)
+	ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
+		APIServerHost: server.URL,
+	})
+	require.NoError(t, err)
+
+	ctx, err := ctxFactory.Build("test")
+	require.NoError(t, err)
+
+	assert.Equal(t, float32(-1), ctx.RESTConfig.QPS)
+	assert.Equal(t, -1, ctx.RESTConfig.Burst)
+	assert.Nil(t, ctx.RESTConfig.RateLimiter)
+}
+
+func Test_NewContextFactory_invalidRateLimits(t *testing.T) {
+	_, err := NewContextFactory(t.Context(), ContextOptions{
+		APIServerHost:    "localhost:8443",
+		KubernetesAPIQPS: new(float32(10)),
+	})
+
+	assert.ErrorContains(t, err, "kubernetesAPIBurst: Required value")
+}
+
+func Test_ContextFactory_separateRateLimiters(t *testing.T) {
+	ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
+		APIServerHost:      "localhost:8443",
+		KubernetesAPIQPS:   new(float32(10)),
+		KubernetesAPIBurst: new(int32(10)),
+	})
+	require.NoError(t, err)
+
+	ctx, err := ctxFactory.Build("test")
+	require.NoError(t, err)
+	reconcilerLimiter := ctx.Client.CoreV1().RESTClient().GetRateLimiter()
+	require.NotNil(t, reconcilerLimiter)
+
+	// Event recording has its own rate limiter, shared by all event sinks.
+	require.NotNil(t, ctxFactory.eventsRestConfig.RateLimiter)
+	assert.NotSame(t, reconcilerLimiter, ctxFactory.eventsRestConfig.RateLimiter)
+	assert.Equal(t, float32(10), ctxFactory.eventsRestConfig.RateLimiter.QPS())
+
+	// Leader election is not rate limited on the client side.
+	leaderElectionClient, err := ctxFactory.LeaderElectionClient()
+	require.NoError(t, err)
+	assert.Nil(t, leaderElectionClient.CoordinationV1().RESTClient().GetRateLimiter())
+	assert.Nil(t, leaderElectionClient.CoreV1().RESTClient().GetRateLimiter())
 }
