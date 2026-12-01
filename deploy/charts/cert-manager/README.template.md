@@ -448,6 +448,10 @@ config:
     format: text
   leaderElectionConfig:
     namespace: kube-system
+  # Client-side rate limits for Kubernetes API requests. If both are unset,
+  # client-side rate limiting is disabled when the API server has API
+  # Priority and Fairness enabled, and is otherwise 20 QPS with a burst
+  # of 50. Set both to -1 to disable client-side rate limiting.
   kubernetesAPIQPS: 9000
   kubernetesAPIBurst: 9000
   numberOfConcurrentWorkers: 200
@@ -1068,6 +1072,12 @@ kind: WebhookConfiguration
 # This should be uncommented and set as a default by the chart once
 # the apiVersion of WebhookConfiguration graduates beyond v1alpha1.
 securePort: 10250
+# Client-side rate limits for Kubernetes API requests. If both are unset,
+# client-side rate limiting is disabled when the API server has API
+# Priority and Fairness enabled, and is otherwise 20 QPS with a burst
+# of 50. Set both to -1 to disable client-side rate limiting.
+kubernetesAPIQPS: 9000
+kubernetesAPIBurst: 9000
 # Configure the metrics server for TLS
 # See https://cert-manager.io/docs/devops-tips/prometheus-metrics/#tls
 metricsTLSConfig:
@@ -1603,6 +1613,12 @@ logging:
  format: text
 leaderElectionConfig:
  namespace: kube-system
+# Client-side rate limits for Kubernetes API requests. If both are unset,
+# client-side rate limiting is disabled when the API server has API
+# Priority and Fairness enabled, and is otherwise 20 QPS with a burst
+# of 50. Set both to -1 to disable client-side rate limiting.
+kubernetesAPIQPS: 9000
+kubernetesAPIBurst: 9000
 # Configure the metrics server for TLS
 # See https://cert-manager.io/docs/devops-tips/prometheus-metrics/#tls
 metricsTLSConfig:

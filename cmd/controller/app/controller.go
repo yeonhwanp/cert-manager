@@ -195,8 +195,12 @@ func Run(rootCtx context.Context, opts *config.ControllerConfiguration) error {
 			if err != nil {
 				return err
 			}
+			leaderElectionClient, err := ctxFactory.LeaderElectionClient()
+			if err != nil {
+				return fmt.Errorf("error creating leader election client: %w", err)
+			}
 			errorCh := make(chan error, 1)
-			if err := startLeaderElection(rootCtx, opts, ctx.Client, ctx.Recorder, leaderelection.LeaderCallbacks{
+			if err := startLeaderElection(rootCtx, opts, leaderElectionClient, ctx.Recorder, leaderelection.LeaderCallbacks{
 				OnStartedLeading: func(_ context.Context) {
 					close(elected)
 				},

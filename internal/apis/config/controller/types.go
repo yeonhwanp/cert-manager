@@ -37,11 +37,20 @@ type ControllerConfiguration struct {
 	// Paths to a kubeconfig. Only required if out-of-cluster.
 	KubeConfig string
 
-	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver
-	KubernetesAPIQPS float32
+	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
+	// If kubernetesAPIQPS and kubernetesAPIBurst are both unset, client-side
+	// rate limiting is disabled when the apiserver has API Priority and
+	// Fairness enabled, and is otherwise 20 QPS with a burst of 50.
+	// If set, it must be -1, which disables client-side rate limiting, or at
+	// least 1, and kubernetesAPIBurst must also be set.
+	// Leader election is not rate limited on the client side, and event
+	// recording has a separate limit of the same size.
+	KubernetesAPIQPS *float32
 
-	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver
-	KubernetesAPIBurst int
+	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver.
+	// If set, it must be at least kubernetesAPIQPS, or -1 if kubernetesAPIQPS
+	// is -1, and kubernetesAPIQPS must also be set.
+	KubernetesAPIBurst *int32
 
 	// If set, this limits the scope of cert-manager to a single namespace and
 	// ClusterIssuers are disabled. If not specified, all namespaces will be

@@ -72,3 +72,32 @@ func ValidateLeaderElectionConfig(leaderElectionConfig *shared.LeaderElectionCon
 
 	return allErrors
 }
+
+// ValidateKubernetesAPIRateLimits validates optional client-side rate limits
+// for Kubernetes API requests. QPS and burst must either both be unset, both
+// be -1 to disable client-side rate limiting, or QPS must be at least 1 and
+// burst must be at least QPS.
+func ValidateKubernetesAPIRateLimits(qps *float32, burst *int32, fldPath *field.Path) field.ErrorList {
+	qpsPath := fldPath.Child("kubernetesAPIQPS")
+	burstPath := fldPath.Child("kubernetesAPIBurst")
+
+	switch {
+	case qps == nil && burst == nil:
+		return nil
+	case qps == nil:
+		return field.ErrorList{field.Required(qpsPath, "must be set when kubernetesAPIBurst is set")}
+	case burst == nil:
+		return field.ErrorList{field.Required(burstPath, "must be set when kubernetesAPIQPS is set")}
+	case *qps == -1:
+		if *burst != -1 {
+			return field.ErrorList{field.Invalid(burstPath, *burst, "must be -1 when kubernetesAPIQPS is -1")}
+		}
+		return nil
+	case !(*qps >= 1): // also rejects NaN
+		return field.ErrorList{field.Invalid(qpsPath, *qps, "must be -1 or greater than or equal to 1")}
+	case float32(*burst) < *qps:
+		return field.ErrorList{field.Invalid(burstPath, *burst, "must be greater than or equal to kubernetesAPIQPS")}
+	default:
+		return nil
+	}
+}

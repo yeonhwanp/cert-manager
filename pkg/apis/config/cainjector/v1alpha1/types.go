@@ -32,6 +32,20 @@ type CAInjectorConfiguration struct {
 	// If not specified, the cainjector will attempt to load the in-cluster-config.
 	KubeConfig string `json:"kubeConfig,omitempty"`
 
+	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
+	// If kubernetesAPIQPS and kubernetesAPIBurst are both unset, client-side
+	// rate limiting is disabled when the apiserver has API Priority and
+	// Fairness enabled, and is otherwise 20 QPS with a burst of 50.
+	// If set, it must be -1, which disables client-side rate limiting, or at
+	// least 1, and kubernetesAPIBurst must also be set.
+	// Leader election is not rate limited on the client side.
+	KubernetesAPIQPS *float32 `json:"kubernetesAPIQPS,omitempty"`
+
+	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver.
+	// If set, it must be at least kubernetesAPIQPS, or -1 if kubernetesAPIQPS
+	// is -1, and kubernetesAPIQPS must also be set.
+	KubernetesAPIBurst *int32 `json:"kubernetesAPIBurst,omitempty"`
+
 	// If set, this limits the scope of cainjector to a single namespace.
 	// If set, cainjector will not update resources with certificates outside of the
 	// configured namespace.
