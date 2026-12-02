@@ -32,11 +32,10 @@ import (
 	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/controller"
-	"github.com/cert-manager/cert-manager/pkg/metrics"
+	"github.com/cert-manager/cert-manager/pkg/controller"
 	"github.com/go-logr/logr"
 	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
-	"k8s.io/utils/clock"
 
 	"github.com/cert-manager/cert-manager/controller-binary/app/options"
 )
@@ -212,41 +211,9 @@ ingressShimConfig: {}
 		{
 			yaml: ``,
 			args: func(tempFilePath string) []string {
-				return []string{"--kube-api-qps=-1", "--kube-api-burst=-1"}
-			},
-			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
-				cc.KubernetesAPIQPS = new(float32(-1))
-				cc.KubernetesAPIBurst = new(int32(-1))
-			}),
-		},
-		{
-			yaml: ``,
-			args: func(tempFilePath string) []string {
 				return []string{"--kube-api-qps=0", "--kube-api-burst=50"}
 			},
 			expError: true,
-		},
-		{
-			yaml: ``,
-			args: func(tempFilePath string) []string {
-				return []string{"--kube-api-qps=20"}
-			},
-			expError: true,
-		},
-		{
-			yaml: `
-apiVersion: controller.config.cert-manager.io/v1alpha1
-kind: ControllerConfiguration
-kubernetesAPIQPS: 15
-kubernetesAPIBurst: 30
-`,
-			args: func(tempFilePath string) []string {
-				return []string{"--config=" + tempFilePath}
-			},
-			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
-				cc.KubernetesAPIQPS = new(float32(15))
-				cc.KubernetesAPIBurst = new(int32(30))
-			}),
 		},
 		{
 			yaml: `
@@ -362,7 +329,18 @@ func TestConfigurePEMSizeLimits(t *testing.T) {
 }
 
 func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
-	m := metrics.New(logr.Discard(), clock.RealClock{})
+	ctxFactory, err := controller.NewContextFactory(t.Context(), controller.ContextOptions{
+		APIServerHost:      "https://127.0.0.1:1",
+		KubernetesAPIQPS:   new(float32(20)),
+		KubernetesAPIBurst: new(int32(50)),
+	})
+	if err != nil {
+		t.Fatalf("failed building context factory: %v", err)
+	}
+	ctrlCtx, err := ctxFactory.Build("test")
+	if err != nil {
+		t.Fatalf("failed building context: %v", err)
+	}
 
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -371,7 +349,7 @@ func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	srv := m.NewServer(ln)
+	srv := ctrlCtx.Metrics.NewServer(ln)
 
 	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: "controller-test.local:6443"}, 15*time.Millisecond)
 

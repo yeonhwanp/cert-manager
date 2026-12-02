@@ -36,29 +36,6 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/server/tls/authority"
 )
 
-func writeTestKubeconfig(t *testing.T, serverURL string) string {
-	t.Helper()
-	kubeconfig := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-- name: test
-  cluster:
-    server: %s
-contexts:
-- name: test
-  context:
-    cluster: test
-    user: test
-current-context: test
-users:
-- name: test
-  user: {}
-`, serverURL)
-	p := filepath.Join(t.TempDir(), "kubeconfig")
-	require.NoError(t, os.WriteFile(p, []byte(kubeconfig), 0o600))
-	return p
-}
-
 func TestNewCertManagerWebhookServer_RateLimiting(t *testing.T) {
 	dynamicTLS := shared.TLSConfig{
 		Dynamic: shared.DynamicServingConfig{
@@ -68,87 +45,55 @@ func TestNewCertManagerWebhookServer_RateLimiting(t *testing.T) {
 		},
 	}
 
-	t.Run("unset options with APF enabled disable client-side rate limiting", func(t *testing.T) {
-		var probeCount atomic.Int32
-		apiserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer apiserver.Close()
+	cases := []struct {
+		name      string
+		apf       bool
+		qps       *float32
+		burst     *int32
+		expQPS    float32
+		expBurst  int
+		expProbes int32
+		expErr    bool
+	}{
+		{name: "auto APF enabled", apf: true, expQPS: -1, expBurst: -1, expProbes: 1},
+		{name: "auto APF disabled fallback", apf: false, expQPS: 20, expBurst: 50, expProbes: 1},
+		{name: "explicit honored despite APF", apf: true, qps: new(float32(12)), burst: new(int32(24)), expQPS: 12, expBurst: 24},
+		{name: "invalid limits rejected", qps: new(float32(0)), expErr: true},
+	}
 
-		srv, err := NewCertManagerWebhookServer(t.Context(), testr.New(t), config.WebhookConfiguration{
-			KubeConfig: writeTestKubeconfig(t, apiserver.URL),
-			TLSConfig:  dynamicTLS,
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes.Add(1)
+				if tc.apf {
+					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+			kubeconfig := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: t\n  cluster:\n    server: %s\ncontexts:\n- name: t\n  context:\n    cluster: t\n    user: t\ncurrent-context: t\nusers:\n- name: t\n  user: {}\n", srv.URL)
+			require.NoError(t, os.WriteFile(kubeconfigPath, []byte(kubeconfig), 0o600))
+
+			webhookSrv, err := NewCertManagerWebhookServer(t.Context(), testr.New(t), config.WebhookConfiguration{
+				KubeConfig:         kubeconfigPath,
+				TLSConfig:          dynamicTLS,
+				KubernetesAPIQPS:   tc.qps,
+				KubernetesAPIBurst: tc.burst,
+			})
+			if tc.expErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expProbes, probes.Load())
+
+			dynAuth := webhookSrv.CertificateSource.(*tls.DynamicSource).Authority.(*authority.DynamicAuthority)
+			assert.Equal(t, tc.expQPS, dynAuth.RESTConfig.QPS)
+			assert.Equal(t, tc.expBurst, dynAuth.RESTConfig.Burst)
+			assert.Equal(t, tc.expQPS > 0, dynAuth.RESTConfig.RateLimiter != nil)
 		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-
-		dynSource, ok := srv.CertificateSource.(*tls.DynamicSource)
-		require.True(t, ok)
-		dynAuth, ok := dynSource.Authority.(*authority.DynamicAuthority)
-		require.True(t, ok)
-		assert.Equal(t, float32(-1), dynAuth.RESTConfig.QPS)
-		assert.Equal(t, -1, dynAuth.RESTConfig.Burst)
-		assert.Nil(t, dynAuth.RESTConfig.RateLimiter)
-	})
-
-	t.Run("unset options without APF fall back to 20/50", func(t *testing.T) {
-		var probeCount atomic.Int32
-		apiserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer apiserver.Close()
-
-		srv, err := NewCertManagerWebhookServer(t.Context(), testr.New(t), config.WebhookConfiguration{
-			KubeConfig: writeTestKubeconfig(t, apiserver.URL),
-			TLSConfig:  dynamicTLS,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-
-		dynSource, ok := srv.CertificateSource.(*tls.DynamicSource)
-		require.True(t, ok)
-		dynAuth, ok := dynSource.Authority.(*authority.DynamicAuthority)
-		require.True(t, ok)
-		assert.Equal(t, float32(20), dynAuth.RESTConfig.QPS)
-		assert.Equal(t, 50, dynAuth.RESTConfig.Burst)
-		assert.NotNil(t, dynAuth.RESTConfig.RateLimiter)
-	})
-
-	t.Run("explicit limits honored despite APF header and skip probe", func(t *testing.T) {
-		var probeCount atomic.Int32
-		apiserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer apiserver.Close()
-
-		srv, err := NewCertManagerWebhookServer(t.Context(), testr.New(t), config.WebhookConfiguration{
-			KubeConfig:         writeTestKubeconfig(t, apiserver.URL),
-			TLSConfig:          dynamicTLS,
-			KubernetesAPIQPS:   new(float32(12)),
-			KubernetesAPIBurst: new(int32(24)),
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-
-		dynSource, ok := srv.CertificateSource.(*tls.DynamicSource)
-		require.True(t, ok)
-		dynAuth, ok := dynSource.Authority.(*authority.DynamicAuthority)
-		require.True(t, ok)
-		assert.Equal(t, float32(12), dynAuth.RESTConfig.QPS)
-		assert.Equal(t, 24, dynAuth.RESTConfig.Burst)
-		assert.NotNil(t, dynAuth.RESTConfig.RateLimiter)
-	})
-
-	t.Run("invalid limits return an error", func(t *testing.T) {
-		_, err := NewCertManagerWebhookServer(t.Context(), testr.New(t), config.WebhookConfiguration{
-			KubeConfig:       writeTestKubeconfig(t, "http://127.0.0.1:1"),
-			KubernetesAPIQPS: new(float32(0)),
-		})
-		assert.Error(t, err)
-	})
+	}
 }

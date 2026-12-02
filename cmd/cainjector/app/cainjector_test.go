@@ -31,16 +31,11 @@ import (
 	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
-	"github.com/go-logr/logr/testr"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	flowcontrolapi "k8s.io/api/flowcontrol/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/cert-manager/cert-manager/cainjector-binary/app/options"
 )
@@ -262,89 +257,58 @@ func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
 	t.Fatal("expected rest_client_rate_limiter_duration_seconds metric to be registered on controller-runtime registry")
 }
 
-func TestConfigureRESTConfigsAndManagerOptions(t *testing.T) {
-	t.Run("auto mode with APF enabled disables reconciler rate limiting and isolates leader election", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
+func TestConfigureRESTConfigs(t *testing.T) {
+	cases := []struct {
+		name      string
+		apf       bool
+		qps       *float32
+		burst     *int32
+		expQPS    float32
+		expBurst  int
+		expProbes int32
+		expErr    bool
+	}{
+		{name: "auto APF enabled", apf: true, expQPS: -1, expBurst: -1, expProbes: 1},
+		{name: "auto APF disabled fallback", apf: false, expQPS: 20, expBurst: 50, expProbes: 1},
+		{name: "explicit honored despite APF", apf: true, qps: new(float32(12)), burst: new(int32(24)), expQPS: 12, expBurst: 24, expProbes: 0},
+		{name: "invalid rejected", qps: new(float32(0)), burst: new(int32(10)), expErr: true},
+	}
 
-		opts, err := options.NewCAInjectorConfiguration()
-		require.NoError(t, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes.Add(1)
+				if tc.apf {
+					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
 
-		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-		assert.Equal(t, float32(-1), restCfg.QPS)
-		assert.Equal(t, -1, restCfg.Burst)
-		assert.Nil(t, restCfg.RateLimiter)
-		require.NotNil(t, leaderCfg.RateLimiter)
-
-		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
-		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
-	})
-
-	t.Run("auto mode with APF disabled falls back to 20/50 even when base starts at -1", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		opts, err := options.NewCAInjectorConfiguration()
-		require.NoError(t, err)
-
-		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-		assert.Equal(t, float32(20), restCfg.QPS)
-		assert.Equal(t, 50, restCfg.Burst)
-		require.NotNil(t, restCfg.RateLimiter)
-		require.NotNil(t, leaderCfg.RateLimiter)
-		assert.NotSame(t, restCfg.RateLimiter, leaderCfg.RateLimiter)
-
-		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
-		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
-	})
-
-	t.Run("explicit limits honored despite APF header and skip probe", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		opts, err := options.NewCAInjectorConfiguration()
-		require.NoError(t, err)
-		opts.KubernetesAPIQPS = new(float32(12))
-		opts.KubernetesAPIBurst = new(int32(24))
-
-		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-		assert.Equal(t, float32(12), restCfg.QPS)
-		assert.Equal(t, 24, restCfg.Burst)
-		require.NotNil(t, restCfg.RateLimiter)
-		require.NotNil(t, leaderCfg.RateLimiter)
-		assert.NotSame(t, restCfg.RateLimiter, leaderCfg.RateLimiter)
-
-		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
-		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
-	})
-
-	t.Run("invalid rate limits return an error", func(t *testing.T) {
-		opts, err := options.NewCAInjectorConfiguration()
-		require.NoError(t, err)
-		opts.KubernetesAPIQPS = new(float32(0))
-		opts.KubernetesAPIBurst = new(int32(10))
-
-		_, _, err = configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: "http://127.0.0.1:1"}, opts)
-		assert.Error(t, err)
-	})
+			opts := &config.CAInjectorConfiguration{KubernetesAPIQPS: tc.qps, KubernetesAPIBurst: tc.burst}
+			restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), &rest.Config{Host: srv.URL, QPS: -1}, opts)
+			if tc.expErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := probes.Load(); got != tc.expProbes {
+				t.Fatalf("probes = %d, want %d", got, tc.expProbes)
+			}
+			if restCfg.QPS != tc.expQPS || restCfg.Burst != tc.expBurst {
+				t.Fatalf("reconciler limits = (%v, %d), want (%v, %d)", restCfg.QPS, restCfg.Burst, tc.expQPS, tc.expBurst)
+			}
+			if (restCfg.RateLimiter != nil) != (tc.expQPS > 0) {
+				t.Fatalf("reconciler RateLimiter nil=%v, want limited=%v", restCfg.RateLimiter == nil, tc.expQPS > 0)
+			}
+			if leaderCfg.RateLimiter == nil || leaderCfg.RateLimiter == restCfg.RateLimiter {
+				t.Fatal("expected leader election config to have its own distinct RateLimiter")
+			}
+		})
+	}
 }

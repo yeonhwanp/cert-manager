@@ -23,64 +23,47 @@ import (
 )
 
 // AddKubernetesAPIRateLimitFlags registers optional --kube-api-qps and
-// --kube-api-burst flags that leave the target pointers untouched unless the
-// flag is explicitly provided on the command line.
+// --kube-api-burst flags that only write into the target pointers when passed.
 func AddKubernetesAPIRateLimitFlags(fs *pflag.FlagSet, qps **float32, burst **int32) {
-	fs.Var(&optionalFloat32Value{target: qps}, "kube-api-qps",
-		"Maximum queries-per-second of requests sent to the Kubernetes apiserver. "+
-			"If unset (along with --kube-api-burst), client-side rate limiting is disabled when API Priority and Fairness is detected on the API server, and falls back to 20 QPS / 50 burst otherwise. "+
-			"Must be set together with --kube-api-burst to either -1 (disable client-side rate limiting) or >= 1.")
-	fs.Var(&optionalInt32Value{target: burst}, "kube-api-burst",
-		"Maximum burst of requests sent to the Kubernetes apiserver. "+
-			"Must be set together with --kube-api-qps to either -1 (when --kube-api-qps is -1) or >= --kube-api-qps.")
+	fs.Var(&optionalFloat32{target: qps}, "kube-api-qps",
+		"Maximum queries-per-second sent to the Kubernetes apiserver. "+
+			"Unset uses AP&F when enabled and falls back to 20/50 otherwise; set both flags to -1 or >= 1.")
+	fs.Var(&optionalInt32{target: burst}, "kube-api-burst",
+		"Maximum burst of requests sent to the Kubernetes apiserver. Must be set together with --kube-api-qps.")
 }
 
-type optionalFloat32Value struct {
-	target **float32
-}
+type optionalFloat32 struct{ target **float32 }
 
-func (v *optionalFloat32Value) String() string {
-	if v == nil || v.target == nil || *v.target == nil {
+func (v *optionalFloat32) Type() string { return "float32" }
+func (v *optionalFloat32) String() string {
+	if *v.target == nil {
 		return ""
 	}
 	return strconv.FormatFloat(float64(**v.target), 'g', -1, 32)
 }
-
-func (v *optionalFloat32Value) Set(s string) error {
-	parsed, err := strconv.ParseFloat(s, 32)
+func (v *optionalFloat32) Set(s string) error {
+	p, err := strconv.ParseFloat(s, 32)
 	if err != nil {
 		return err
 	}
-	f := float32(parsed)
-	*v.target = &f
+	*v.target = new(float32(p))
 	return nil
 }
 
-func (v *optionalFloat32Value) Type() string {
-	return "float32"
-}
+type optionalInt32 struct{ target **int32 }
 
-type optionalInt32Value struct {
-	target **int32
-}
-
-func (v *optionalInt32Value) String() string {
-	if v == nil || v.target == nil || *v.target == nil {
+func (v *optionalInt32) Type() string { return "int32" }
+func (v *optionalInt32) String() string {
+	if *v.target == nil {
 		return ""
 	}
 	return strconv.FormatInt(int64(**v.target), 10)
 }
-
-func (v *optionalInt32Value) Set(s string) error {
-	parsed, err := strconv.ParseInt(s, 0, 32)
+func (v *optionalInt32) Set(s string) error {
+	p, err := strconv.ParseInt(s, 0, 32)
 	if err != nil {
 		return err
 	}
-	i := int32(parsed)
-	*v.target = &i
+	*v.target = new(int32(p))
 	return nil
-}
-
-func (v *optionalInt32Value) Type() string {
-	return "int32"
 }

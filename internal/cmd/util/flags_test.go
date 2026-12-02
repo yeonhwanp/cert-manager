@@ -25,92 +25,44 @@ import (
 )
 
 func TestAddKubernetesAPIRateLimitFlags(t *testing.T) {
-	t.Run("unset flags leave pointers nil", func(t *testing.T) {
-		var qps *float32
-		var burst *int32
-		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-		AddKubernetesAPIRateLimitFlags(fs, &qps, &burst)
+	cases := []struct {
+		name    string
+		initQPS *float32
+		initB   *int32
+		args    []string
+		expQPS  *float32
+		expB    *int32
+		expErr  bool
+		expStrQ string
+		expStrB string
+	}{
+		{name: "unset stays nil"},
+		{name: "positive values", args: []string{"--kube-api-qps=20.5", "--kube-api-burst=50"}, expQPS: new(float32(20.5)), expB: new(int32(50)), expStrQ: "20.5", expStrB: "50"},
+		{name: "explicit zero", args: []string{"--kube-api-qps=0", "--kube-api-burst=0"}, expQPS: new(float32(0)), expB: new(int32(0)), expStrQ: "0", expStrB: "0"},
+		{name: "explicit -1", args: []string{"--kube-api-qps=-1", "--kube-api-burst=-1"}, expQPS: new(float32(-1)), expB: new(int32(-1)), expStrQ: "-1", expStrB: "-1"},
+		{name: "overrides one pre-populated field", initQPS: new(float32(20)), initB: new(int32(50)), args: []string{"--kube-api-qps=30"}, expQPS: new(float32(30)), expB: new(int32(50)), expStrQ: "30", expStrB: "50"},
+		{name: "invalid qps", args: []string{"--kube-api-qps=abc"}, expErr: true},
+		{name: "invalid burst", args: []string{"--kube-api-burst=1.5"}, expErr: true},
+	}
 
-		require.NoError(t, fs.Parse(nil))
-		assert.Nil(t, qps)
-		assert.Nil(t, burst)
-		assert.False(t, fs.Changed("kube-api-qps"))
-		assert.False(t, fs.Changed("kube-api-burst"))
-		assert.Equal(t, "", fs.Lookup("kube-api-qps").Value.String())
-		assert.Equal(t, "", fs.Lookup("kube-api-burst").Value.String())
-		assert.Equal(t, "float32", fs.Lookup("kube-api-qps").Value.Type())
-		assert.Equal(t, "int32", fs.Lookup("kube-api-burst").Value.Type())
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qps, burst := tc.initQPS, tc.initB
+			fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			AddKubernetesAPIRateLimitFlags(fs, &qps, &burst)
 
-	t.Run("explicit values including zero and -1 populate pointers", func(t *testing.T) {
-		cases := []struct {
-			name     string
-			args     []string
-			expQPS   *float32
-			expBurst *int32
-		}{
-			{
-				name:     "positive values",
-				args:     []string{"--kube-api-qps=20.5", "--kube-api-burst=50"},
-				expQPS:   new(float32(20.5)),
-				expBurst: new(int32(50)),
-			},
-			{
-				name:     "explicit zero values",
-				args:     []string{"--kube-api-qps=0", "--kube-api-burst=0"},
-				expQPS:   new(float32(0)),
-				expBurst: new(int32(0)),
-			},
-			{
-				name:     "explicit -1 values",
-				args:     []string{"--kube-api-qps=-1", "--kube-api-burst=-1"},
-				expQPS:   new(float32(-1)),
-				expBurst: new(int32(-1)),
-			},
-			{
-				name:     "only qps passed",
-				args:     []string{"--kube-api-qps=15"},
-				expQPS:   new(float32(15)),
-				expBurst: nil,
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var qps *float32
-				var burst *int32
-				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-				AddKubernetesAPIRateLimitFlags(fs, &qps, &burst)
-
-				require.NoError(t, fs.Parse(tc.args))
-				assert.Equal(t, tc.expQPS, qps)
-				assert.Equal(t, tc.expBurst, burst)
-			})
-		}
-	})
-
-	t.Run("preserves pre-populated values unless overridden by flag", func(t *testing.T) {
-		qps := new(float32(20))
-		burst := new(int32(50))
-		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-		AddKubernetesAPIRateLimitFlags(fs, &qps, &burst)
-
-		require.NoError(t, fs.Parse([]string{"--kube-api-qps=30"}))
-		require.NotNil(t, qps)
-		require.NotNil(t, burst)
-		assert.Equal(t, float32(30), *qps)
-		assert.Equal(t, int32(50), *burst)
-		assert.Equal(t, "30", fs.Lookup("kube-api-qps").Value.String())
-		assert.Equal(t, "50", fs.Lookup("kube-api-burst").Value.String())
-	})
-
-	t.Run("invalid syntax returns parse error", func(t *testing.T) {
-		var qps *float32
-		var burst *int32
-		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-		AddKubernetesAPIRateLimitFlags(fs, &qps, &burst)
-
-		assert.Error(t, fs.Parse([]string{"--kube-api-qps=not-a-number"}))
-		assert.Error(t, fs.Parse([]string{"--kube-api-burst=1.5"}))
-	})
+			err := fs.Parse(tc.args)
+			if tc.expErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expQPS, qps)
+			assert.Equal(t, tc.expB, burst)
+			assert.Equal(t, tc.expStrQ, fs.Lookup("kube-api-qps").Value.String())
+			assert.Equal(t, tc.expStrB, fs.Lookup("kube-api-burst").Value.String())
+			assert.Equal(t, "float32", fs.Lookup("kube-api-qps").Value.Type())
+			assert.Equal(t, "int32", fs.Lookup("kube-api-burst").Value.Type())
+		})
+	}
 }

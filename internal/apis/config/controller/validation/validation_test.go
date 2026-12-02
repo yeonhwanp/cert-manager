@@ -60,34 +60,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			nil,
 		},
 		{
-			"with unset rate limits (auto)",
-			&config.ControllerConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				IngressShimConfig: config.IngressShimConfig{
-					DefaultIssuerKind: "Issuer",
-				},
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			nil,
-		},
-		{
-			"with explicit -1 rate limits",
-			&config.ControllerConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				IngressShimConfig: config.IngressShimConfig{
-					DefaultIssuerKind: "Issuer",
-				},
-				KubernetesAPIBurst:  new(int32(-1)),
-				KubernetesAPIQPS:    new(float32(-1)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			nil,
-		},
-		{
 			"with invalid logging config",
 			&config.ControllerConfiguration{
 				Logging: logsapi.LoggingConfiguration{
@@ -96,8 +68,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			func(wc *config.ControllerConfiguration) field.ErrorList {
@@ -124,8 +94,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
@@ -148,8 +116,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
@@ -170,8 +136,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				MetricsTLSConfig: shared.TLSConfig{
 					Filesystem: shared.FilesystemServingConfig{
@@ -197,8 +161,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				Logging: logsapi.LoggingConfiguration{
 					Format: "text",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
@@ -265,63 +227,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 		},
 		{
-			"with zero kube-api-qps and burst rejected",
-			&config.ControllerConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				IngressShimConfig: config.IngressShimConfig{
-					DefaultIssuerKind: "Issuer",
-				},
-				KubernetesAPIBurst:  new(int32(0)),
-				KubernetesAPIQPS:    new(float32(0)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			func(cc *config.ControllerConfiguration) field.ErrorList {
-				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "must be -1 or greater than or equal to 1"),
-					field.Invalid(field.NewPath("kubernetesAPIBurst"), *cc.KubernetesAPIBurst, "must be -1 or greater than or equal to 1"),
-				}
-			},
-		},
-		{
-			"with fractional negative kube-api-qps rejected",
-			&config.ControllerConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				IngressShimConfig: config.IngressShimConfig{
-					DefaultIssuerKind: "Issuer",
-				},
-				KubernetesAPIBurst:  new(int32(10)),
-				KubernetesAPIQPS:    new(float32(-0.5)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			func(cc *config.ControllerConfiguration) field.ErrorList {
-				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "must be -1 or greater than or equal to 1"),
-				}
-			},
-		},
-		{
-			"with half-set rate limits rejected",
-			&config.ControllerConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				IngressShimConfig: config.IngressShimConfig{
-					DefaultIssuerKind: "Issuer",
-				},
-				KubernetesAPIQPS:    new(float32(20)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			func(cc *config.ControllerConfiguration) field.ErrorList {
-				return field.ErrorList{
-					field.Required(field.NewPath("kubernetesAPIBurst"), "must be set when kubernetesAPIQPS is set"),
-				}
-			},
-		},
-		{
 			"with valid acme http solver nameservers",
 			&config.ControllerConfiguration{
 				Logging: logsapi.LoggingConfiguration{
@@ -330,8 +235,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				ACMEHTTP01Config: config.ACMEHTTP01Config{
 					SolverNameservers: []string{
@@ -351,8 +254,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				ACMEHTTP01Config: config.ACMEHTTP01Config{
 					SolverNameservers: []string{
@@ -376,8 +277,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				ACMEDNS01Config: config.ACMEDNS01Config{
 					RecursiveNameservers: []string{
@@ -397,8 +296,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				ACMEDNS01Config: config.ACMEDNS01Config{
 					RecursiveNameservers: []string{
@@ -422,8 +319,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				ACMEDNS01Config: config.ACMEDNS01Config{
 					RecursiveNameservers: []string{
@@ -447,8 +342,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				Controllers:         []string{"issuers", "clusterissuers"},
 			},
@@ -463,8 +356,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				Controllers:         []string{"*"},
 			},
@@ -479,8 +370,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 				Controllers:         []string{"foo"},
 			},

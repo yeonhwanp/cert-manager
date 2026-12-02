@@ -448,11 +448,8 @@ config:
     format: text
   leaderElectionConfig:
     namespace: kube-system
-  # Client-side Kubernetes API rate limits.
-  # When unset (default), client-side rate limiting is disabled if API Priority and Fairness (AP&F)
-  # is detected on the API server, and falls back to 20 QPS / 50 burst otherwise.
-  # When set, both fields must be specified together as either -1 (disable client-side rate limiting)
-  # or values >= 1 with kubernetesAPIBurst >= kubernetesAPIQPS; explicit values are always honored.
+  # Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
+  # set both together to -1 or >= 1 with burst >= QPS).
   kubernetesAPIQPS: 9000
   kubernetesAPIBurst: 9000
   numberOfConcurrentWorkers: 200
@@ -1073,11 +1070,8 @@ kind: WebhookConfiguration
 # This should be uncommented and set as a default by the chart once
 # the apiVersion of WebhookConfiguration graduates beyond v1alpha1.
 securePort: 10250
-# Client-side Kubernetes API rate limits.
-# When unset (default), client-side rate limiting is disabled if API Priority and Fairness (AP&F)
-# is detected on the API server, and falls back to 20 QPS / 50 burst otherwise.
-# When set, both fields must be specified together as either -1 (disable client-side rate limiting)
-# or values >= 1 with kubernetesAPIBurst >= kubernetesAPIQPS; explicit values are always honored.
+# Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
+# set both together to -1 or >= 1 with burst >= QPS).
 kubernetesAPIQPS: 20
 kubernetesAPIBurst: 50
 # Configure the metrics server for TLS
@@ -1615,11 +1609,8 @@ logging:
  format: text
 leaderElectionConfig:
  namespace: kube-system
-# Client-side Kubernetes API rate limits.
-# When unset (default), client-side rate limiting is disabled if API Priority and Fairness (AP&F)
-# is detected on the API server, and falls back to 20 QPS / 50 burst otherwise.
-# When set, both fields must be specified together as either -1 (disable client-side rate limiting)
-# or values >= 1 with kubernetesAPIBurst >= kubernetesAPIQPS; explicit values are always honored.
+# Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
+# set both together to -1 or >= 1 with burst >= QPS).
 kubernetesAPIQPS: 20
 kubernetesAPIBurst: 50
 # Configure the metrics server for TLS

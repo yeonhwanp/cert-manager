@@ -34,7 +34,6 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/server/tls/authority"
 	"github.com/cert-manager/cert-manager/pkg/util"
 	"github.com/cert-manager/cert-manager/pkg/util/profiling"
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -73,9 +72,17 @@ const (
 func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
-	restConfig, leaderElectionRestConfig, err := configureRESTConfigs(ctx, log, ctrl.GetConfigOrDie(), opts)
+	restConfig, leaderElectionRestConfig, err := configureRESTConfigs(ctx, ctrl.GetConfigOrDie(), opts)
 	if err != nil {
 		return err
+	}
+
+	var defaultNamespaces map[string]cache.Config
+	if opts.Namespace != "" {
+		// If a namespace has been provided, only watch resources in that namespace
+		defaultNamespaces = map[string]cache.Config{
+			opts.Namespace: {},
+		}
 	}
 
 	metricsServerCertificateSource := buildCertificateSource(opts.MetricsTLSConfig, restConfig)
@@ -92,8 +99,64 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 
 	mgr, err := ctrl.NewManager(
 		restConfig,
-		buildManagerOptions(opts, scheme, leaderElectionRestConfig, *metricsServerOptions),
-	)
+		ctrl.Options{
+			Scheme: scheme,
+			Cache: cache.Options{
+				ReaderFailOnMissingInformer: true,
+				DefaultNamespaces:           defaultNamespaces,
+			},
+			Client: client.Options{
+				Cache: &client.CacheOptions{
+					// Why do we disable the cache for v1.Secret?
+					//
+					// 1. To reduce memory use of cainjector, by disabling
+					//    in-memory cache of Secret resources.
+					// 2. To reduce the load on the K8S API server when
+					//    cainjector starts up, caused by the initial listing of
+					//    Secret resources in the cluster.
+					//
+					// Clusters may contain many and / or large Secret
+					// resources.
+					// For example OpenShift clusters may have thousands of
+					// ServiceAccounts and each of these has a Secret with the
+					// associated token.
+					// Or where helm is used, there will be large Secret
+					// resources containing the configuration of each Helm
+					// deployment.
+					//
+					// Ordinarily, the controller-runtime client would implicitly
+					// initialize a client-go cache which would list every
+					// Secret, including the entire data of every Secret.
+					// This initial list operation can place enormous load on
+					// the K8S API server.
+					//
+					// The problem can be alleviated by disabling the implicit cache:
+					// * Here in the client CacheOptions and,
+					// * in NewControllerManagedBy.Watches, by supplying the
+					//   builder.OnlyMetadata option.
+					//
+					// The disadvantage is that this will cause *increased*
+					// ongoing load on the K8S API server later, because the
+					// reconciler for each injectable will GET the source Secret
+					// directly from the K8S API server every time the
+					// injectable is reconciled.
+					DisableFor: []client.Object{
+						&corev1.Secret{},
+					},
+				},
+			},
+			LeaderElection:                opts.LeaderElectionConfig.Enabled,
+			LeaderElectionConfig:          leaderElectionRestConfig,
+			LeaderElectionNamespace:       opts.LeaderElectionConfig.Namespace,
+			LeaderElectionID:              "cert-manager-cainjector-leader-election",
+			LeaderElectionReleaseOnCancel: true,
+			LeaderElectionLabels:          map[string]string{"app.kubernetes.io/managed-by": "cert-manager-cainjector"},
+			LeaderElectionResourceLock:    resourcelock.LeasesResourceLock,
+			LeaseDuration:                 &opts.LeaderElectionConfig.LeaseDuration,
+			RenewDeadline:                 &opts.LeaderElectionConfig.RenewDeadline,
+			RetryPeriod:                   &opts.LeaderElectionConfig.RetryPeriod,
+			Metrics:                       *metricsServerOptions,
+		})
 	if err != nil {
 		return fmt.Errorf("error creating manager: %v", err)
 	}
@@ -200,82 +263,12 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	return nil
 }
 
-func configureRESTConfigs(ctx context.Context, log logr.Logger, baseConfig *rest.Config, opts *config.CAInjectorConfiguration) (*rest.Config, *rest.Config, error) {
+func configureRESTConfigs(ctx context.Context, baseConfig *rest.Config, opts *config.CAInjectorConfiguration) (*rest.Config, *rest.Config, error) {
 	restConfig := util.RestConfigWithUserAgent(baseConfig, "cainjector")
-	if err := kube.ConfigureRateLimits(ctx, log, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
+	if err := kube.ConfigureRateLimits(ctx, logf.FromContext(ctx), restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
 		return nil, nil, err
 	}
-	leaderElectionRestConfig := kube.LeaderElectionRESTConfig(restConfig)
-	return restConfig, leaderElectionRestConfig, nil
-}
-
-func buildManagerOptions(opts *config.CAInjectorConfiguration, scheme *runtime.Scheme, leaderElectionRestConfig *rest.Config, metricsServerOptions metricsserver.Options) ctrl.Options {
-	var defaultNamespaces map[string]cache.Config
-	if opts.Namespace != "" {
-		// If a namespace has been provided, only watch resources in that namespace
-		defaultNamespaces = map[string]cache.Config{
-			opts.Namespace: {},
-		}
-	}
-
-	return ctrl.Options{
-		Scheme: scheme,
-		Cache: cache.Options{
-			ReaderFailOnMissingInformer: true,
-			DefaultNamespaces:           defaultNamespaces,
-		},
-		Client: client.Options{
-			Cache: &client.CacheOptions{
-				// Why do we disable the cache for v1.Secret?
-				//
-				// 1. To reduce memory use of cainjector, by disabling
-				//    in-memory cache of Secret resources.
-				// 2. To reduce the load on the K8S API server when
-				//    cainjector starts up, caused by the initial listing of
-				//    Secret resources in the cluster.
-				//
-				// Clusters may contain many and / or large Secret
-				// resources.
-				// For example OpenShift clusters may have thousands of
-				// ServiceAccounts and each of these has a Secret with the
-				// associated token.
-				// Or where helm is used, there will be large Secret
-				// resources containing the configuration of each Helm
-				// deployment.
-				//
-				// Ordinarily, the controller-runtime client would implicitly
-				// initialize a client-go cache which would list every
-				// Secret, including the entire data of every Secret.
-				// This initial list operation can place enormous load on
-				// the K8S API server.
-				//
-				// The problem can be alleviated by disabling the implicit cache:
-				// * Here in the client CacheOptions and,
-				// * in NewControllerManagedBy.Watches, by supplying the
-				//   builder.OnlyMetadata option.
-				//
-				// The disadvantage is that this will cause *increased*
-				// ongoing load on the K8S API server later, because the
-				// reconciler for each injectable will GET the source Secret
-				// directly from the K8S API server every time the
-				// injectable is reconciled.
-				DisableFor: []client.Object{
-					&corev1.Secret{},
-				},
-			},
-		},
-		LeaderElection:                opts.LeaderElectionConfig.Enabled,
-		LeaderElectionConfig:          leaderElectionRestConfig,
-		LeaderElectionNamespace:       opts.LeaderElectionConfig.Namespace,
-		LeaderElectionID:              "cert-manager-cainjector-leader-election",
-		LeaderElectionReleaseOnCancel: true,
-		LeaderElectionLabels:          map[string]string{"app.kubernetes.io/managed-by": "cert-manager-cainjector"},
-		LeaderElectionResourceLock:    resourcelock.LeasesResourceLock,
-		LeaseDuration:                 &opts.LeaderElectionConfig.LeaseDuration,
-		RenewDeadline:                 &opts.LeaderElectionConfig.RenewDeadline,
-		RetryPeriod:                   &opts.LeaderElectionConfig.RetryPeriod,
-		Metrics:                       metricsServerOptions,
-	}
+	return restConfig, kube.LeaderElectionRESTConfig(restConfig), nil
 }
 
 type runnableNoLeaderElectionFunc func(context.Context) error

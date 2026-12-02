@@ -86,20 +86,20 @@ type Metrics struct {
 	log      logr.Logger
 	registry *prometheus.Registry
 
-	clockTimeSeconds                     prometheus.CounterFunc
-	clockTimeSecondsGauge                prometheus.GaugeFunc
-	acmeClientRequestDurationSeconds     *prometheus.SummaryVec
-	acmeClientRequestCount               *prometheus.CounterVec
-	venafiClientRequestDurationSeconds   *prometheus.SummaryVec
-	venafiOAuthTokenRequestsTotal        *prometheus.CounterVec
-	venafiOAuthTokenRequestDurationSecs  prometheus.Histogram
-	controllerSyncCallCount              *prometheus.CounterVec
-	controllerSyncErrorCount             *prometheus.CounterVec
-	restClientRateLimiterDurationSeconds *prometheus.HistogramVec
-	challengeCollector                   prometheus.Collector
-	certificateCollector                 prometheus.Collector
-	issuerCollector                      prometheus.Collector
-	clusterIssuerCollector               prometheus.Collector
+	clockTimeSeconds                    prometheus.CounterFunc
+	clockTimeSecondsGauge               prometheus.GaugeFunc
+	acmeClientRequestDurationSeconds    *prometheus.SummaryVec
+	acmeClientRequestCount              *prometheus.CounterVec
+	venafiClientRequestDurationSeconds  *prometheus.SummaryVec
+	venafiOAuthTokenRequestsTotal       *prometheus.CounterVec
+	venafiOAuthTokenRequestDurationSecs prometheus.Histogram
+	controllerSyncCallCount             *prometheus.CounterVec
+	controllerSyncErrorCount            *prometheus.CounterVec
+	restClientRateLimiterLatency        *prometheus.HistogramVec
+	challengeCollector                  prometheus.Collector
+	certificateCollector                prometheus.Collector
+	issuerCollector                     prometheus.Collector
+	clusterIssuerCollector              prometheus.Collector
 }
 
 // New creates a Metrics struct and populates it with prometheus metric types.
@@ -225,7 +225,7 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 			[]string{"controller"},
 		)
 
-		restClientRateLimiterDurationSeconds = prometheus.NewHistogramVec(
+		restClientRateLimiterLatency = prometheus.NewHistogramVec(
 			prometheus.HistogramOpts{
 				Name:    "rest_client_rate_limiter_duration_seconds",
 				Help:    "Client side rate limiter latency in seconds. Broken down by verb, and host.",
@@ -237,7 +237,7 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 
 	// Wire client-go's global rate limiter latency metric hook to the histogram
 	// exposed by this controller's Prometheus registry.
-	clientGoRateLimiterLatency.metric.Store(restClientRateLimiterDurationSeconds)
+	clientGoRateLimiterLatency.metric.Store(restClientRateLimiterLatency)
 	RegisterClientGoMetrics()
 
 	// Create Registry and register the recommended collectors
@@ -251,16 +251,16 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 		log:      log.WithName("metrics"),
 		registry: registry,
 
-		clockTimeSeconds:                     clockTimeSeconds,
-		clockTimeSecondsGauge:                clockTimeSecondsGauge,
-		acmeClientRequestCount:               acmeClientRequestCount,
-		acmeClientRequestDurationSeconds:     acmeClientRequestDurationSeconds,
-		venafiClientRequestDurationSeconds:   venafiClientRequestDurationSeconds,
-		venafiOAuthTokenRequestsTotal:        venafiOAuthTokenRequestsTotal,
-		venafiOAuthTokenRequestDurationSecs:  venafiOAuthTokenRequestDurationSecs,
-		controllerSyncCallCount:              controllerSyncCallCount,
-		controllerSyncErrorCount:             controllerSyncErrorCount,
-		restClientRateLimiterDurationSeconds: restClientRateLimiterDurationSeconds,
+		clockTimeSeconds:                    clockTimeSeconds,
+		clockTimeSecondsGauge:               clockTimeSecondsGauge,
+		acmeClientRequestCount:              acmeClientRequestCount,
+		acmeClientRequestDurationSeconds:    acmeClientRequestDurationSeconds,
+		venafiClientRequestDurationSeconds:  venafiClientRequestDurationSeconds,
+		venafiOAuthTokenRequestsTotal:       venafiOAuthTokenRequestsTotal,
+		venafiOAuthTokenRequestDurationSecs: venafiOAuthTokenRequestDurationSecs,
+		controllerSyncCallCount:             controllerSyncCallCount,
+		controllerSyncErrorCount:            controllerSyncErrorCount,
+		restClientRateLimiterLatency:        restClientRateLimiterLatency,
 	}
 
 	return m
@@ -297,7 +297,7 @@ func (m *Metrics) NewServer(ln net.Listener) *http.Server {
 	m.registry.MustRegister(m.acmeClientRequestCount)
 	m.registry.MustRegister(m.controllerSyncCallCount)
 	m.registry.MustRegister(m.controllerSyncErrorCount)
-	m.registry.MustRegister(m.restClientRateLimiterDurationSeconds)
+	m.registry.MustRegister(m.restClientRateLimiterLatency)
 
 	if m.challengeCollector != nil {
 		m.registry.MustRegister(m.challengeCollector)

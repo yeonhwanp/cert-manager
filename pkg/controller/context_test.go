@@ -35,145 +35,81 @@ func Test_NewContextFactory(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Ensure a single RateLimiter is preserved across reconciler Contexts.
+	// Reconciler contexts share one RateLimiter; leader election and event recording get separate budgets.
 	ctx1, err := ctxFactory.Build("test-1")
 	require.NoError(t, err)
 	ctx2, err := ctxFactory.Build("test-2")
 	require.NoError(t, err)
+	leaderCtx, err := ctxFactory.BuildLeaderElection()
+	require.NoError(t, err)
 
 	assert.NotNil(t, ctx1.RESTConfig.RateLimiter)
 	assert.Same(t, ctx1.RESTConfig.RateLimiter, ctx2.RESTConfig.RateLimiter)
-
-	// Ensure leader election gets its own private RateLimiter, never the shared reconciler bucket.
-	leaderCtx, err := ctxFactory.BuildLeaderElection()
-	require.NoError(t, err)
 	assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
 	assert.NotSame(t, ctx1.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
-
-	// Ensure the event recording sink gets its own RateLimiter, separate from both reconcilers and leader election.
 	assert.NotNil(t, ctxFactory.eventRestConfig.RateLimiter)
 	assert.NotSame(t, ctx1.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
 	assert.NotSame(t, leaderCtx.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
 }
 
 func Test_NewContextFactory_RateLimiting(t *testing.T) {
-	t.Run("explicit limits honored despite APF header and probe skipped", func(t *testing.T) {
-		var probeCount atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+	cases := []struct {
+		name      string
+		apf       bool
+		qps       *float32
+		burst     *int32
+		expQPS    float32
+		expBurst  int
+		expProbes int32
+		expErr    bool
+	}{
+		{name: "explicit honored despite APF", apf: true, qps: new(float32(15)), burst: new(int32(30)), expQPS: 15, expBurst: 30},
+		{name: "explicit -1 without APF", apf: false, qps: new(float32(-1)), burst: new(int32(-1)), expQPS: -1, expBurst: -1},
+		{name: "unset with APF", apf: true, expQPS: -1, expBurst: -1, expProbes: 1},
+		{name: "unset without APF falls back to 20/50", apf: false, expQPS: 20, expBurst: 50, expProbes: 1},
+		{name: "invalid half-set rejected", qps: new(float32(10)), expErr: true},
+	}
 
-		ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
-			APIServerHost:      server.URL,
-			KubernetesAPIQPS:   new(float32(15)),
-			KubernetesAPIBurst: new(int32(30)),
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes.Add(1)
+				if tc.apf {
+					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
+				APIServerHost:      srv.URL,
+				KubernetesAPIQPS:   tc.qps,
+				KubernetesAPIBurst: tc.burst,
+			})
+			if tc.expErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expProbes, probes.Load())
+
+			reconcilerCtx, err := ctxFactory.Build("reconciler")
+			require.NoError(t, err)
+			leaderCtx, err := ctxFactory.BuildLeaderElection()
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expQPS, reconcilerCtx.RESTConfig.QPS)
+			assert.Equal(t, tc.expBurst, reconcilerCtx.RESTConfig.Burst)
+			assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
+			if tc.expQPS < 0 {
+				assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
+				assert.Nil(t, ctxFactory.eventRestConfig.RateLimiter)
+			} else {
+				assert.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
+				assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
+				assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
+			}
 		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-
-		reconcilerCtx, err := ctxFactory.Build("reconciler")
-		require.NoError(t, err)
-		assert.Equal(t, float32(15), reconcilerCtx.RESTConfig.QPS)
-		assert.Equal(t, 30, reconcilerCtx.RESTConfig.Burst)
-		assert.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-		leaderCtx, err := ctxFactory.BuildLeaderElection()
-		require.NoError(t, err)
-		assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-		assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
-	})
-
-	t.Run("explicit -1 disables rate limiting despite no APF header and probe skipped", func(t *testing.T) {
-		var probeCount atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
-			APIServerHost:      server.URL,
-			KubernetesAPIQPS:   new(float32(-1)),
-			KubernetesAPIBurst: new(int32(-1)),
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-
-		reconcilerCtx, err := ctxFactory.Build("reconciler")
-		require.NoError(t, err)
-		assert.Equal(t, float32(-1), reconcilerCtx.RESTConfig.QPS)
-		assert.Equal(t, -1, reconcilerCtx.RESTConfig.Burst)
-		assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-		leaderCtx, err := ctxFactory.BuildLeaderElection()
-		require.NoError(t, err)
-		assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-		assert.Nil(t, ctxFactory.eventRestConfig.RateLimiter)
-	})
-
-	t.Run("unset options disable rate limiting when APF header is present", func(t *testing.T) {
-		var probeCount atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			assert.Equal(t, "/livez/ping", req.URL.Path)
-			assert.Equal(t, http.MethodHead, req.Method)
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
-			APIServerHost: server.URL,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-
-		reconcilerCtx, err := ctxFactory.Build("reconciler")
-		require.NoError(t, err)
-		assert.Equal(t, float32(-1), reconcilerCtx.RESTConfig.QPS)
-		assert.Equal(t, -1, reconcilerCtx.RESTConfig.Burst)
-		assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-		leaderCtx, err := ctxFactory.BuildLeaderElection()
-		require.NoError(t, err)
-		assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-	})
-
-	t.Run("unset options fall back to 20/50 when APF header is absent", func(t *testing.T) {
-		var probeCount atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
-			APIServerHost: server.URL,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-
-		reconcilerCtx, err := ctxFactory.Build("reconciler")
-		require.NoError(t, err)
-		assert.Equal(t, float32(20), reconcilerCtx.RESTConfig.QPS)
-		assert.Equal(t, 50, reconcilerCtx.RESTConfig.Burst)
-		assert.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-		leaderCtx, err := ctxFactory.BuildLeaderElection()
-		require.NoError(t, err)
-		assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-		assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
-		assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
-	})
-
-	t.Run("invalid rate limits return an error", func(t *testing.T) {
-		_, err := NewContextFactory(t.Context(), ContextOptions{
-			APIServerHost:    "http://127.0.0.1:1",
-			KubernetesAPIQPS: new(float32(10)),
-		})
-		assert.Error(t, err)
-	})
+	}
 }

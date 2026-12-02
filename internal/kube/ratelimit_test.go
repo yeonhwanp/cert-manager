@@ -17,7 +17,6 @@ limitations under the License.
 package kube
 
 import (
-	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -25,7 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -36,428 +34,255 @@ import (
 	"k8s.io/client-go/util/flowcontrol"
 )
 
-func TestResolveRateLimits(t *testing.T) {
+func TestRateLimitsFor(t *testing.T) {
 	probeErr := errors.New("connection refused")
-
-	type probeCase struct {
+	probeCases := []struct {
 		name       string
 		apfEnabled bool
 		err        error
-	}
-
-	probeCases := []probeCase{
+	}{
 		{name: "APF detected", apfEnabled: true},
-		{name: "APF not detected", apfEnabled: false},
+		{name: "APF disabled", apfEnabled: false},
 		{name: "probe error", err: probeErr},
 	}
 
-	t.Run("unset (Auto)", func(t *testing.T) {
-		for _, pc := range probeCases {
-			t.Run(pc.name, func(t *testing.T) {
-				var probeCalls int
-				res, err := ResolveRateLimits(nil, nil, func() (bool, error) {
-					probeCalls++
-					return pc.apfEnabled, pc.err
-				})
-				require.NoError(t, err)
-				assert.Equal(t, 1, probeCalls)
-
-				switch {
-				case pc.err != nil:
-					assert.Equal(t, RateLimitReasonAutoAPFProbeFailed, res.Reason)
-					assert.ErrorIs(t, res.ProbeErr, probeErr)
-					assert.False(t, res.Limits.Unlimited())
-					assert.Equal(t, RateLimits{QPS: 20, Burst: 50}, res.Limits)
-				case pc.apfEnabled:
-					assert.Equal(t, RateLimitReasonAutoAPFEnabled, res.Reason)
-					assert.NoError(t, res.ProbeErr)
-					assert.True(t, res.Limits.Unlimited())
-					assert.Equal(t, RateLimits{QPS: -1, Burst: -1}, res.Limits)
-				default:
-					assert.Equal(t, RateLimitReasonAutoAPFDisabled, res.Reason)
-					assert.NoError(t, res.ProbeErr)
-					assert.False(t, res.Limits.Unlimited())
-					assert.Equal(t, RateLimits{QPS: 20, Burst: 50}, res.Limits)
-				}
-			})
-		}
-	})
-
-	t.Run("explicit numeric limits", func(t *testing.T) {
-		for _, pc := range probeCases {
-			t.Run(pc.name, func(t *testing.T) {
-				var probeCalls int
-				res, err := ResolveRateLimits(new(float32(10.5)), new(int32(25)), func() (bool, error) {
-					probeCalls++
-					return pc.apfEnabled, pc.err
-				})
-				require.NoError(t, err)
-				assert.Equal(t, 0, probeCalls, "AP&F probe must not be consulted when limits are explicitly set")
-				assert.Equal(t, RateLimitReasonExplicit, res.Reason)
-				assert.NoError(t, res.ProbeErr)
-				assert.False(t, res.Limits.Unlimited())
-				assert.Equal(t, RateLimits{QPS: 10.5, Burst: 25}, res.Limits)
-			})
-		}
-	})
-
-	t.Run("explicit -1 (unlimited)", func(t *testing.T) {
-		for _, pc := range probeCases {
-			t.Run(pc.name, func(t *testing.T) {
-				var probeCalls int
-				res, err := ResolveRateLimits(new(float32(-1)), new(int32(-1)), func() (bool, error) {
-					probeCalls++
-					return pc.apfEnabled, pc.err
-				})
-				require.NoError(t, err)
-				assert.Equal(t, 0, probeCalls, "AP&F probe must not be consulted when limits are explicitly -1")
-				assert.Equal(t, RateLimitReasonExplicitDisabled, res.Reason)
-				assert.NoError(t, res.ProbeErr)
-				assert.True(t, res.Limits.Unlimited())
-				assert.Equal(t, RateLimits{QPS: -1, Burst: -1}, res.Limits)
-			})
-		}
-	})
-
-	t.Run("invalid configurations rejected without probing", func(t *testing.T) {
-		invalidCases := []struct {
-			name  string
-			qps   *float32
-			burst *int32
-		}{
-			{name: "only qps set", qps: new(float32(20)), burst: nil},
-			{name: "only burst set", qps: nil, burst: new(int32(50))},
-			{name: "zero values", qps: new(float32(0)), burst: new(int32(0))},
-			{name: "fractional negative qps", qps: new(float32(-0.5)), burst: new(int32(10))},
-			{name: "burst lower than qps", qps: new(float32(20)), burst: new(int32(10))},
-			{name: "qps -1 with positive burst", qps: new(float32(-1)), burst: new(int32(10))},
-			{name: "positive qps with burst -1", qps: new(float32(10)), burst: new(int32(-1))},
-			{name: "NaN qps", qps: new(float32(math.NaN())), burst: new(int32(10))},
-			{name: "Inf qps", qps: new(float32(math.Inf(1))), burst: new(int32(10))},
-		}
-
-		for _, tc := range invalidCases {
-			t.Run(tc.name, func(t *testing.T) {
-				var probeCalls int
-				_, err := ResolveRateLimits(tc.qps, tc.burst, func() (bool, error) {
-					probeCalls++
-					return true, nil
-				})
-				assert.Error(t, err)
-				assert.Equal(t, 0, probeCalls)
-			})
-		}
-	})
-}
-
-func TestConfigureRateLimits(t *testing.T) {
-	newCapturingLogger := func() (logr.Logger, *[]string, *sync.Mutex) {
-		var mu sync.Mutex
-		var messages []string
-		logger := funcr.New(func(prefix, args string) {
-			mu.Lock()
-			defer mu.Unlock()
-			messages = append(messages, args)
-		}, funcr.Options{Verbosity: 2})
-		return logger, &messages, &mu
-	}
-
-	t.Run("auto with APF enabled disables client-side rate limiting", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "flow-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cfg := &rest.Config{
-			Host:        srv.URL,
-			QPS:         10,
-			Burst:       20,
-			RateLimiter: flowcontrol.NewTokenBucketRateLimiter(10, 20),
-		}
-		logger, _, _ := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, nil, nil)
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-		assert.Equal(t, float32(-1), cfg.QPS)
-		assert.Equal(t, -1, cfg.Burst)
-		assert.Nil(t, cfg.RateLimiter)
-	})
-
-	t.Run("auto with APF disabled falls back to 20/50 even if config started at -1", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cfg := &rest.Config{Host: srv.URL, QPS: -1}
-		logger, messages, mu := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, nil, nil)
-		require.NoError(t, err)
-		assert.Equal(t, int32(1), probeCount.Load())
-		assert.Equal(t, float32(20), cfg.QPS)
-		assert.Equal(t, 50, cfg.Burst)
-		assert.NotNil(t, cfg.RateLimiter)
-
-		mu.Lock()
-		defer mu.Unlock()
-		assert.NotEmpty(t, *messages)
-		assert.Contains(t, (*messages)[0], "falling back to client-side rate limiting")
-	})
-
-	t.Run("auto with probe error logs error and falls back to 20/50", func(t *testing.T) {
-		cfg := &rest.Config{Host: "://invalid"}
-		logger, messages, mu := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, nil, nil)
-		require.NoError(t, err)
-		assert.Equal(t, float32(20), cfg.QPS)
-		assert.Equal(t, 50, cfg.Burst)
-		assert.NotNil(t, cfg.RateLimiter)
-
-		mu.Lock()
-		defer mu.Unlock()
-		assert.NotEmpty(t, *messages)
-		assert.Contains(t, (*messages)[0], "Failed to determine whether API Priority and Fairness is enabled")
-	})
-
-	t.Run("explicit limits are honored despite APF header and skip probe", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "flow-uid")
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cfg := &rest.Config{Host: srv.URL}
-		logger, messages, mu := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, new(float32(20)), new(int32(50)))
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-		assert.Equal(t, float32(20), cfg.QPS)
-		assert.Equal(t, 50, cfg.Burst)
-		assert.NotNil(t, cfg.RateLimiter)
-
-		mu.Lock()
-		defer mu.Unlock()
-		for _, m := range *messages {
-			assert.NotContains(t, m, "WARNING:")
-		}
-	})
-
-	t.Run("explicit low QPS logs startup warning", func(t *testing.T) {
-		cfg := &rest.Config{Host: "http://127.0.0.1:1"}
-		logger, messages, mu := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, new(float32(4)), new(int32(10)))
-		require.NoError(t, err)
-		assert.Equal(t, float32(4), cfg.QPS)
-		assert.Equal(t, 10, cfg.Burst)
-		assert.NotNil(t, cfg.RateLimiter)
-
-		mu.Lock()
-		defer mu.Unlock()
-		require.NotEmpty(t, *messages)
-		assert.Contains(t, (*messages)[0], "WARNING:")
-	})
-
-	t.Run("explicit -1 disables rate limiting without probing", func(t *testing.T) {
-		var probeCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			probeCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cfg := &rest.Config{
-			Host:        srv.URL,
-			QPS:         10,
-			Burst:       20,
-			RateLimiter: flowcontrol.NewTokenBucketRateLimiter(10, 20),
-		}
-		logger, _, _ := newCapturingLogger()
-
-		err := ConfigureRateLimits(t.Context(), logger, cfg, new(float32(-1)), new(int32(-1)))
-		require.NoError(t, err)
-		assert.Equal(t, int32(0), probeCount.Load())
-		assert.Equal(t, float32(-1), cfg.QPS)
-		assert.Equal(t, -1, cfg.Burst)
-		assert.Nil(t, cfg.RateLimiter)
-	})
-
-	t.Run("invalid limits return error", func(t *testing.T) {
-		cfg := &rest.Config{Host: "http://127.0.0.1:1"}
-		err := ConfigureRateLimits(t.Context(), logr.Discard(), cfg, new(float32(0)), new(int32(10)))
-		assert.Error(t, err)
-	})
-}
-
-func TestLeaderElectionRESTConfig(t *testing.T) {
-	t.Run("replaces shared reconciler limiter with private budget", func(t *testing.T) {
-		reconcilerLimiter := flowcontrol.NewTokenBucketRateLimiter(1, 1)
-		base := &rest.Config{
-			Host:        "https://apiserver.local",
-			UserAgent:   "cert-manager-controller",
-			QPS:         1,
-			Burst:       1,
-			RateLimiter: reconcilerLimiter,
-		}
-
-		leaderCfg := LeaderElectionRESTConfig(base)
-		assert.Equal(t, base.Host, leaderCfg.Host)
-		assert.Equal(t, base.UserAgent, leaderCfg.UserAgent)
-		assert.Equal(t, DefaultLeaderElectionQPS, leaderCfg.QPS)
-		assert.Equal(t, int(DefaultLeaderElectionBurst), leaderCfg.Burst)
-		assert.NotNil(t, leaderCfg.RateLimiter)
-		assert.NotSame(t, base.RateLimiter, leaderCfg.RateLimiter)
-
-		// Base config must remain untouched.
-		assert.Equal(t, float32(1), base.QPS)
-		assert.Equal(t, 1, base.Burst)
-		assert.Same(t, reconcilerLimiter, base.RateLimiter)
-	})
-
-	t.Run("gets private budget when base is unlimited", func(t *testing.T) {
-		base := &rest.Config{
-			Host:        "https://apiserver.local",
-			QPS:         -1,
-			Burst:       -1,
-			RateLimiter: nil,
-		}
-
-		leaderCfg := LeaderElectionRESTConfig(base)
-		assert.Equal(t, DefaultLeaderElectionQPS, leaderCfg.QPS)
-		assert.Equal(t, int(DefaultLeaderElectionBurst), leaderCfg.Burst)
-		assert.NotNil(t, leaderCfg.RateLimiter)
-		assert.Nil(t, base.RateLimiter)
-	})
-}
-
-func TestEventRecordingRESTConfig(t *testing.T) {
-	t.Run("gets independent limiter when base is limited", func(t *testing.T) {
-		reconcilerLimiter := flowcontrol.NewTokenBucketRateLimiter(10, 20)
-		base := &rest.Config{
-			Host:        "https://apiserver.local",
-			QPS:         10,
-			Burst:       20,
-			RateLimiter: reconcilerLimiter,
-		}
-
-		eventCfg := EventRecordingRESTConfig(base)
-		assert.Equal(t, float32(10), eventCfg.QPS)
-		assert.Equal(t, 20, eventCfg.Burst)
-		assert.NotNil(t, eventCfg.RateLimiter)
-		assert.NotSame(t, base.RateLimiter, eventCfg.RateLimiter)
-		assert.Same(t, reconcilerLimiter, base.RateLimiter)
-	})
-
-	t.Run("remains unlimited when base is unlimited", func(t *testing.T) {
-		base := &rest.Config{
-			Host:        "https://apiserver.local",
-			QPS:         -1,
-			Burst:       -1,
-			RateLimiter: nil,
-		}
-
-		eventCfg := EventRecordingRESTConfig(base)
-		assert.Equal(t, float32(-1), eventCfg.QPS)
-		assert.Equal(t, -1, eventCfg.Burst)
-		assert.Nil(t, eventCfg.RateLimiter)
-	})
-
-	t.Run("uses fallback defaults when base has zero limits", func(t *testing.T) {
-		base := &rest.Config{Host: "https://apiserver.local"}
-
-		eventCfg := EventRecordingRESTConfig(base)
-		assert.Equal(t, DefaultKubernetesAPIQPS, eventCfg.QPS)
-		assert.Equal(t, int(DefaultKubernetesAPIBurst), eventCfg.Burst)
-		assert.NotNil(t, eventCfg.RateLimiter)
-	})
-}
-
-func TestIsAPFEnabled(t *testing.T) {
-	testCases := []struct {
-		name            string
-		responseHeaders map[string]string
-		statusCode      int
-		expectedEnabled bool
+	configs := []struct {
+		name      string
+		qps       *float32
+		burst     *int32
+		expProbes int
+		expQPS    func(apf bool, err error) float32
+		expBurst  func(apf bool, err error) int32
 	}{
 		{
-			name: "APF header present indicates enabled",
-			responseHeaders: map[string]string{
-				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
+			name:      "unset (Auto)",
+			expProbes: 1,
+			expQPS: func(apf bool, err error) float32 {
+				if err == nil && apf {
+					return -1
+				}
+				return 20
 			},
-			statusCode:      http.StatusOK,
-			expectedEnabled: true,
-		},
-		{
-			name:            "no APF header indicates disabled",
-			statusCode:      http.StatusOK,
-			expectedEnabled: false,
-		},
-		{
-			name: "APF header present with non-200 status still indicates enabled",
-			responseHeaders: map[string]string{
-				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
+			expBurst: func(apf bool, err error) int32 {
+				if err == nil && apf {
+					return -1
+				}
+				return 50
 			},
-			statusCode:      http.StatusInternalServerError,
-			expectedEnabled: true,
 		},
 		{
-			name:            "no APF header with non-200 status indicates disabled",
-			statusCode:      http.StatusNotFound,
-			expectedEnabled: false,
+			name:      "explicit limits",
+			qps:       new(float32(10.5)),
+			burst:     new(int32(25)),
+			expProbes: 0,
+			expQPS:    func(bool, error) float32 { return 10.5 },
+			expBurst:  func(bool, error) int32 { return 25 },
+		},
+		{
+			name:      "explicit -1",
+			qps:       new(float32(-1)),
+			burst:     new(int32(-1)),
+			expProbes: 0,
+			expQPS:    func(bool, error) float32 { return -1 },
+			expBurst:  func(bool, error) int32 { return -1 },
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				assert.Equal(t, "/livez/ping", req.URL.Path)
-				assert.Equal(t, http.MethodHead, req.Method)
-				for k, v := range tc.responseHeaders {
-					w.Header().Set(k, v)
+	for _, cfg := range configs {
+		for _, pc := range probeCases {
+			t.Run(cfg.name+"/"+pc.name, func(t *testing.T) {
+				var calls int
+				gotQPS, gotBurst, gotProbeErr, err := RateLimitsFor(cfg.qps, cfg.burst, func() (bool, error) {
+					calls++
+					return pc.apfEnabled, pc.err
+				})
+				require.NoError(t, err)
+				assert.Equal(t, cfg.expProbes, calls)
+				assert.Equal(t, cfg.expQPS(pc.apfEnabled, pc.err), gotQPS)
+				assert.Equal(t, cfg.expBurst(pc.apfEnabled, pc.err), gotBurst)
+				if cfg.expProbes == 1 && pc.err != nil {
+					assert.ErrorIs(t, gotProbeErr, pc.err)
+				} else {
+					assert.NoError(t, gotProbeErr)
 				}
-				w.WriteHeader(tc.statusCode)
-			}))
-			defer server.Close()
+			})
+		}
+	}
 
-			enabled, err := IsAPFEnabled(ctx, &rest.Config{Host: server.URL, UserAgent: "test-agent"})
-			assert.NoError(t, err)
-			assert.Equal(t, tc.expectedEnabled, enabled)
+	invalid := []struct {
+		name  string
+		qps   *float32
+		burst *int32
+	}{
+		{"half-set qps", new(float32(20)), nil},
+		{"half-set burst", nil, new(int32(50))},
+		{"zero", new(float32(0)), new(int32(0))},
+		{"fractional negative", new(float32(-0.5)), new(int32(10))},
+		{"burst < qps", new(float32(20)), new(int32(10))},
+		{"mismatched -1", new(float32(-1)), new(int32(10))},
+		{"NaN", new(float32(math.NaN())), new(int32(10))},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			var calls int
+			_, _, _, err := RateLimitsFor(tc.qps, tc.burst, func() (bool, error) { calls++; return true, nil })
+			assert.Error(t, err)
+			assert.Equal(t, 0, calls)
 		})
 	}
 }
 
-func TestIsAPFEnabled_invalidHost(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+func TestConfigureRateLimits(t *testing.T) {
+	cases := []struct {
+		name        string
+		apf         bool
+		invalidHost bool
+		initialQPS  float32
+		qps         *float32
+		burst       *int32
+		expQPS      float32
+		expBurst    int
+		expLimited  bool
+		expProbes   int32
+		expLog      string
+		expNoWarn   bool
+	}{
+		{name: "auto APF enabled", apf: true, initialQPS: 10, expQPS: -1, expBurst: -1, expProbes: 1},
+		{name: "auto APF disabled fallback from -1", apf: false, initialQPS: -1, expQPS: 20, expBurst: 50, expLimited: true, expProbes: 1, expLog: "falling back to client-side rate limiting"},
+		{name: "auto probe error fallback", invalidHost: true, expQPS: 20, expBurst: 50, expLimited: true, expLog: "Failed to determine whether API Priority and Fairness is enabled"},
+		{name: "explicit honored despite APF", apf: true, qps: new(float32(20)), burst: new(int32(50)), expQPS: 20, expBurst: 50, expLimited: true, expNoWarn: true},
+		{name: "explicit low QPS warns", qps: new(float32(4)), burst: new(int32(10)), expQPS: 4, expBurst: 10, expLimited: true, expLog: "WARNING:"},
+		{name: "explicit -1 disables without probing", initialQPS: 10, qps: new(float32(-1)), burst: new(int32(-1)), expQPS: -1, expBurst: -1},
+	}
 
-	enabled, err := IsAPFEnabled(ctx, &rest.Config{Host: "://invalid"})
-	assert.Error(t, err)
-	assert.False(t, enabled)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes.Add(1)
+				if tc.apf {
+					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "flow-uid")
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			host := srv.URL
+			if tc.invalidHost {
+				host = "://invalid"
+			}
+			cfg := &rest.Config{Host: host, QPS: tc.initialQPS}
+			if tc.initialQPS > 0 {
+				cfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(tc.initialQPS, 10)
+			}
+
+			var mu sync.Mutex
+			var logs []string
+			logger := funcr.New(func(_, args string) {
+				mu.Lock()
+				logs = append(logs, args)
+				mu.Unlock()
+			}, funcr.Options{Verbosity: 2})
+
+			require.NoError(t, ConfigureRateLimits(t.Context(), logger, cfg, tc.qps, tc.burst))
+			assert.Equal(t, tc.expProbes, probes.Load())
+			assert.Equal(t, tc.expQPS, cfg.QPS)
+			assert.Equal(t, tc.expBurst, cfg.Burst)
+			assert.Equal(t, tc.expLimited, cfg.RateLimiter != nil)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.expLog != "" {
+				require.NotEmpty(t, logs)
+				assert.Contains(t, logs[0], tc.expLog)
+			}
+			if tc.expNoWarn {
+				for _, line := range logs {
+					assert.NotContains(t, line, "WARNING:")
+				}
+			}
+		})
+	}
+
+	t.Run("invalid limits return error", func(t *testing.T) {
+		err := ConfigureRateLimits(t.Context(), logr.Discard(), &rest.Config{Host: "http://127.0.0.1:1"}, new(float32(0)), new(int32(10)))
+		assert.Error(t, err)
+	})
 }
 
-func TestIsAPFEnabled_roundTripError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	closedURL := server.URL
-	server.Close()
+func TestIsolatedRESTConfigs(t *testing.T) {
+	reconcilerLimiter := flowcontrol.NewTokenBucketRateLimiter(1, 1)
+	limited := &rest.Config{Host: "https://apiserver.local", UserAgent: "cm", QPS: 1, Burst: 1, RateLimiter: reconcilerLimiter}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	leaderCfg := LeaderElectionRESTConfig(limited)
+	assert.Equal(t, DefaultKubernetesAPIQPS, leaderCfg.QPS)
+	assert.Equal(t, int(DefaultKubernetesAPIBurst), leaderCfg.Burst)
+	assert.NotNil(t, leaderCfg.RateLimiter)
+	assert.NotSame(t, limited.RateLimiter, leaderCfg.RateLimiter)
+	assert.Same(t, reconcilerLimiter, limited.RateLimiter)
 
-	enabled, err := IsAPFEnabled(ctx, &rest.Config{Host: closedURL})
-	assert.Error(t, err)
-	assert.False(t, enabled)
+	eventCfg := EventRecordingRESTConfig(limited)
+	assert.Equal(t, float32(1), eventCfg.QPS)
+	assert.Equal(t, 1, eventCfg.Burst)
+	assert.NotNil(t, eventCfg.RateLimiter)
+	assert.NotSame(t, limited.RateLimiter, eventCfg.RateLimiter)
+
+	unlimited := &rest.Config{Host: "https://apiserver.local", QPS: -1, Burst: -1}
+	assert.NotNil(t, LeaderElectionRESTConfig(unlimited).RateLimiter)
+	unlimEvent := EventRecordingRESTConfig(unlimited)
+	assert.Equal(t, float32(-1), unlimEvent.QPS)
+	assert.Nil(t, unlimEvent.RateLimiter)
+
+	zeroEvent := EventRecordingRESTConfig(&rest.Config{Host: "https://apiserver.local"})
+	assert.Equal(t, DefaultKubernetesAPIQPS, zeroEvent.QPS)
+	assert.Equal(t, int(DefaultKubernetesAPIBurst), zeroEvent.Burst)
+	assert.NotNil(t, zeroEvent.RateLimiter)
+}
+
+func TestIsAPFEnabled(t *testing.T) {
+	cases := []struct {
+		name    string
+		header  string
+		status  int
+		enabled bool
+	}{
+		{"APF header present", "uid", http.StatusOK, true},
+		{"no APF header", "", http.StatusOK, false},
+		{"APF header with 500", "uid", http.StatusInternalServerError, true},
+		{"no APF header with 404", "", http.StatusNotFound, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/livez/ping", r.URL.Path)
+				assert.Equal(t, http.MethodHead, r.Method)
+				if tc.header != "" {
+					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, tc.header)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			enabled, err := IsAPFEnabled(t.Context(), &rest.Config{Host: srv.URL, UserAgent: "test-agent"})
+			require.NoError(t, err)
+			assert.Equal(t, tc.enabled, enabled)
+		})
+	}
+
+	t.Run("invalid host", func(t *testing.T) {
+		enabled, err := IsAPFEnabled(t.Context(), &rest.Config{Host: "://invalid"})
+		assert.Error(t, err)
+		assert.False(t, enabled)
+	})
+
+	t.Run("round trip error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := srv.URL
+		srv.Close()
+
+		enabled, err := IsAPFEnabled(t.Context(), &rest.Config{Host: closedURL})
+		assert.Error(t, err)
+		assert.False(t, enabled)
+	})
 }

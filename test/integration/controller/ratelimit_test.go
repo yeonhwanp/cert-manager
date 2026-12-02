@@ -40,28 +40,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
+func writeAdminKubeconfig(t *testing.T, env *envtest.Environment) string {
+	t.Helper()
+	user, err := env.ControlPlane.AddUser(envtest.User{Name: "rate-limit-test", Groups: []string{"system:masters"}}, env.Config)
+	require.NoError(t, err)
+	kubeconfigBytes, err := user.KubeConfig()
+	require.NoError(t, err)
+	p := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(p, kubeconfigBytes, 0o600))
+	return p
+}
+
 func TestKubernetesAPIRateLimiting(t *testing.T) {
 	env, stopControlPlane := apiserver.RunBareControlPlane(t)
 	t.Cleanup(stopControlPlane)
 
-	user, err := env.ControlPlane.AddUser(envtest.User{
-		Name:   "rate-limit-test-user",
-		Groups: []string{"system:masters"},
-	}, env.Config)
-	require.NoError(t, err)
-
-	kubeconfigBytes, err := user.KubeConfig()
-	require.NoError(t, err)
-
-	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
-	require.NoError(t, os.WriteFile(kubeconfigPath, kubeconfigBytes, 0o600))
-
+	kubeconfigPath := writeAdminKubeconfig(t, env)
 	observerClient, err := kubernetes.NewForConfig(env.Config)
 	require.NoError(t, err)
 
 	t.Run("leader election lease renewal succeeds under hard 1 QPS limit and reconcile load", func(t *testing.T) {
 		ctx := logr.NewContext(t.Context(), testr.New(t))
-
 		ctxFactory, err := controllerpkg.NewContextFactory(ctx, controllerpkg.ContextOptions{
 			Kubeconfig:         kubeconfigPath,
 			KubernetesAPIQPS:   new(float32(1)),
@@ -71,39 +70,25 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 
 		reconcilerCtx, err := ctxFactory.Build("reconciler-load")
 		require.NoError(t, err)
+		leaderCtx, err := ctxFactory.BuildLeaderElection()
+		require.NoError(t, err)
 		assert.Equal(t, float32(1), reconcilerCtx.RESTConfig.QPS)
 		assert.Equal(t, 1, reconcilerCtx.RESTConfig.Burst)
 		require.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-		leaderCtx, err := ctxFactory.BuildLeaderElection()
-		require.NoError(t, err)
 		require.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
 		assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
 
-		const (
-			leaseNamespace = "default"
-			leaseName      = "cert-manager-rate-limit-test"
-		)
-
+		const leaseNamespace, leaseName = "default", "cert-manager-rate-limit-test"
 		lock, err := resourcelock.New(
-			resourcelock.LeasesResourceLock,
-			leaseNamespace,
-			leaseName,
-			leaderCtx.Client.CoreV1(),
-			leaderCtx.Client.CoordinationV1(),
-			resourcelock.ResourceLockConfig{
-				Identity:      "rate-limit-test-leader",
-				EventRecorder: leaderCtx.Recorder,
-			},
+			resourcelock.LeasesResourceLock, leaseNamespace, leaseName,
+			leaderCtx.Client.CoreV1(), leaderCtx.Client.CoordinationV1(),
+			resourcelock.ResourceLockConfig{Identity: "rate-limit-test-leader", EventRecorder: leaderCtx.Recorder},
 		)
 		require.NoError(t, err)
 
 		leCtx, cancelLE := context.WithCancel(ctx)
-		defer cancelLE()
-
 		elected := make(chan struct{})
 		var leadershipLost atomic.Bool
-
 		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 			Lock:            lock,
 			LeaseDuration:   3 * time.Second,
@@ -111,9 +96,7 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 			RetryPeriod:     500 * time.Millisecond,
 			ReleaseOnCancel: true,
 			Callbacks: leaderelection.LeaderCallbacks{
-				OnStartedLeading: func(_ context.Context) {
-					close(elected)
-				},
+				OnStartedLeading: func(context.Context) { close(elected) },
 				OnStoppedLeading: func() {
 					if leCtx.Err() == nil {
 						leadershipLost.Store(true)
@@ -124,14 +107,8 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 		require.NoError(t, err)
 
 		leDone := make(chan struct{})
-		go func() {
-			defer close(leDone)
-			elector.Run(leCtx)
-		}()
-		t.Cleanup(func() {
-			cancelLE()
-			<-leDone
-		})
+		go func() { defer close(leDone); elector.Run(leCtx) }()
+		t.Cleanup(func() { cancelLE(); <-leDone })
 
 		select {
 		case <-elected:
@@ -141,17 +118,14 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 
 		initialLease, err := observerClient.CoordinationV1().Leases(leaseNamespace).Get(ctx, leaseName, metav1.GetOptions{})
 		require.NoError(t, err)
-		require.NotNil(t, initialLease.Spec.RenewTime)
 		lastRenewTime := initialLease.Spec.RenewTime.Time
 
-		// Saturate the reconciler client's 1 QPS / 1 burst token bucket with concurrent requests.
+		// Saturate the 1 QPS / 1 burst reconciler limiter with 8 concurrent workers.
 		loadCtx, cancelLoad := context.WithCancel(ctx)
 		var loadWG sync.WaitGroup
-		var completedReconcileReqs atomic.Int64
+		var completedReqs atomic.Int64
 		loadStart := time.Now()
-
-		const workers = 8
-		for range workers {
+		for range 8 {
 			loadWG.Go(func() {
 				for {
 					_, getErr := reconcilerCtx.Client.CoreV1().Namespaces().Get(loadCtx, leaseNamespace, metav1.GetOptions{})
@@ -159,23 +133,18 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 						return
 					}
 					if getErr == nil {
-						completedReconcileReqs.Add(1)
+						completedReqs.Add(1)
 					}
 				}
 			})
 		}
-		t.Cleanup(func() {
-			cancelLoad()
-			loadWG.Wait()
-		})
+		t.Cleanup(func() { cancelLoad(); loadWG.Wait() })
 
-		// Record an event while reconcile traffic is saturating the reconciler limiter.
+		// Emit an event and verify it lands while reconcile workers are still saturating the reconciler limiter.
 		defaultNS, err := observerClient.CoreV1().Namespaces().Get(ctx, leaseNamespace, metav1.GetOptions{})
 		require.NoError(t, err)
 		reconcilerCtx.Recorder.Eventf(defaultNS, corev1.EventTypeNormal, "RateLimitTest", "event recorded on independent sink budget")
 
-		// Verify the event recorded on the independent event sink budget reaches the API server
-		// while reconcile traffic is still actively saturating the reconciler limiter.
 		err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, func(pollCtx context.Context) (bool, error) {
 			events, listErr := observerClient.CoreV1().Events(leaseNamespace).List(pollCtx, metav1.ListOptions{})
 			if listErr != nil {
@@ -190,8 +159,6 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 		})
 		require.NoError(t, err, "expected event recorded during reconcile load to reach the API server")
 
-		// Wait for at least 3 distinct lease renewals spanning beyond RenewDeadline (2s)
-		// while the reconciler limiter stays saturated.
 		var renewals int
 		err = wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 10*time.Second, false, func(pollCtx context.Context) (bool, error) {
 			if leadershipLost.Load() {
@@ -205,81 +172,52 @@ func TestKubernetesAPIRateLimiting(t *testing.T) {
 				lastRenewTime = lease.Spec.RenewTime.Time
 				renewals++
 			}
-			return renewals >= 3 && time.Since(loadStart) >= 2500*time.Millisecond && completedReconcileReqs.Load() >= 2, nil
+			return renewals >= 3 && time.Since(loadStart) >= 2500*time.Millisecond && completedReqs.Load() >= 2, nil
 		})
 		cancelLoad()
 		loadWG.Wait()
 		loadDuration := time.Since(loadStart)
 
 		require.NoError(t, err, "leader election failed to renew lease under 1 QPS reconcile load")
-		assert.False(t, leadershipLost.Load(), "leader election lost leadership under reconcile load")
-
-		// Confirm the reconciler's explicit 1 QPS / 1 burst cap was actively enforced
-		// despite kube-apiserver advertising API Priority and Fairness.
-		reqs := completedReconcileReqs.Load()
-		maxExpected := int64(loadDuration.Seconds()) + 3 // 1 burst + 1 req/s + small scheduling slack
-		assert.LessOrEqual(t, reqs, maxExpected, "reconciler completed %d requests in %s, exceeding 1 QPS cap", reqs, loadDuration)
+		assert.False(t, leadershipLost.Load())
+		assert.LessOrEqual(t, completedReqs.Load(), int64(loadDuration.Seconds())+3)
 	})
 
 	t.Run("unset options disable client-side rate limiting against APF-enabled apiserver", func(t *testing.T) {
 		ctx := logr.NewContext(t.Context(), testr.New(t))
-
-		ctxFactory, err := controllerpkg.NewContextFactory(ctx, controllerpkg.ContextOptions{
-			Kubeconfig: kubeconfigPath,
-		})
+		ctxFactory, err := controllerpkg.NewContextFactory(ctx, controllerpkg.ContextOptions{Kubeconfig: kubeconfigPath})
 		require.NoError(t, err)
 
 		reconcilerCtx, err := ctxFactory.Build("reconciler-auto")
 		require.NoError(t, err)
-		assert.Equal(t, float32(-1), reconcilerCtx.RESTConfig.QPS)
-		assert.Equal(t, -1, reconcilerCtx.RESTConfig.Burst)
-		assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
 		leaderCtx, err := ctxFactory.BuildLeaderElection()
 		require.NoError(t, err)
+		assert.Equal(t, float32(-1), reconcilerCtx.RESTConfig.QPS)
+		assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
 		assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
 	})
 }
 
 func TestKubernetesAPIRateLimiting_APFDisabled(t *testing.T) {
-	env := &envtest.Environment{
-		AttachControlPlaneOutput: false,
-	}
+	env := &envtest.Environment{}
 	env.ControlPlane.GetAPIServer().Configure().Set("enable-priority-and-fairness", "false")
-
 	_, err := env.Start()
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, env.Stop())
-	})
-
-	user, err := env.ControlPlane.AddUser(envtest.User{
-		Name:   "apf-disabled-test-user",
-		Groups: []string{"system:masters"},
-	}, env.Config)
-	require.NoError(t, err)
-
-	kubeconfigBytes, err := user.KubeConfig()
-	require.NoError(t, err)
-
-	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
-	require.NoError(t, os.WriteFile(kubeconfigPath, kubeconfigBytes, 0o600))
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
 
 	ctx := logr.NewContext(t.Context(), testr.New(t))
-
 	ctxFactory, err := controllerpkg.NewContextFactory(ctx, controllerpkg.ContextOptions{
-		Kubeconfig: kubeconfigPath,
+		Kubeconfig: writeAdminKubeconfig(t, env),
 	})
 	require.NoError(t, err)
 
 	reconcilerCtx, err := ctxFactory.Build("reconciler-fallback")
 	require.NoError(t, err)
+	leaderCtx, err := ctxFactory.BuildLeaderElection()
+	require.NoError(t, err)
 	assert.Equal(t, float32(20), reconcilerCtx.RESTConfig.QPS)
 	assert.Equal(t, 50, reconcilerCtx.RESTConfig.Burst)
 	require.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
-
-	leaderCtx, err := ctxFactory.BuildLeaderElection()
-	require.NoError(t, err)
 	require.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
 	assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
 }
