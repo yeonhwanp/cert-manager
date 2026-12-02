@@ -372,15 +372,16 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 	// Add cert-manager types to the default Kubernetes Scheme so Events can be
 	// logged properly.
 
-	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
 	eventConfig := rest.CopyConfig(restConfig)
 	eventConfig.RateLimiter = c.eventRateLimiter
 	eventClient, err := clientv1.NewForConfig(eventConfig)
 	if err != nil {
 		return nil, fmt.Errorf("error creating event client: %w", err)
 	}
+
+	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
 	eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: eventClient.Events("")})
 	recorder := eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: util.PrefixFromUserAgent(restConfig.UserAgent)})
 

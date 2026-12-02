@@ -109,7 +109,11 @@ func Test_NewContextFactory_RateLimits(t *testing.T) {
 			if tc.qps != nil {
 				assert.Zero(t, probes.Load(), "explicit limits must not probe AP&F")
 			}
-			assert.Contains(t, logs.String(), tc.expLog)
+			if tc.expLog == "" {
+				assert.Empty(t, logs.String())
+			} else {
+				assert.Contains(t, logs.String(), tc.expLog)
+			}
 		})
 	}
 }
