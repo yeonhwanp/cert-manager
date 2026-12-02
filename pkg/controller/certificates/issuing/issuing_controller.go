@@ -207,16 +207,11 @@ func (c *controller) ProcessItem(ctx context.Context, key types.NamespacedName) 
 		return c.ensureSecretData(ctx, log, crt)
 	}
 
-	if crt.Status.NextPrivateKeySecretName == nil ||
-		len(*crt.Status.NextPrivateKeySecretName) == 0 {
-		// Do nothing if the next private key secret name is not set
-		return nil
-	}
-
-	// Fetch and parse the 'next private key secret'
-	nextPrivateKeySecret, err := c.secretLister.Secrets(crt.Namespace).Get(*crt.Status.NextPrivateKeySecretName)
+	// Fetch and parse the 'next private key secret'. An unset name is reported as
+	// not found, the same as a Secret we must not use.
+	nextPrivateKeySecret, err := certificates.GetNextPrivateKeySecret(c.secretLister.Secrets(crt.Namespace), crt)
 	if apierrors.IsNotFound(err) {
-		log.V(logf.DebugLevel).Info("Next private key secret does not exist, waiting for keymanager controller")
+		log.V(logf.DebugLevel).Info("Next private key secret does not exist or is not owned by this Certificate, waiting for keymanager controller")
 		// If secret does not exist, do nothing (keymanager will handle this).
 		return nil
 	}
@@ -264,7 +259,9 @@ func (c *controller) ProcessItem(ctx context.Context, key types.NamespacedName) 
 
 	// Verify the CSR options match what is requested in certificate.spec.
 	// If there are violations in the spec, then the requestmanager will handle this.
-	requestViolations, err := utilpki.RequestMatchesSpec(req, crt.Spec)
+	requestViolations, err := utilpki.RequestMatchesSpec(req, crt.Spec,
+		utilpki.WithNameConstraints(utilfeature.DefaultFeatureGate.Enabled(feature.NameConstraints)),
+	)
 	if err != nil {
 		return err
 	}
@@ -297,14 +294,22 @@ func (c *controller) ProcessItem(ctx context.Context, key types.NamespacedName) 
 		log.V(logf.ErrorLevel).Info("Certificate does not have an issuing condition")
 		return nil
 	}
-	// If the CertificateRequest for this revision failed before the
-	// Issuing condition was last updated on the Certificate, then it must be a
-	// failed CertificateRequest from the previous issuance for the same
+	// If the CertificateRequest for this revision reports Reason=Failed before
+	// the Issuing condition was last updated on the Certificate, then it must
+	// be a failed CertificateRequest from the previous issuance for the same
 	// revision. Leave it to the certificate-requests controller to delete the
 	// CertificateRequest and create a new one.
-	if req.Status.FailureTime != nil && crReadyCond != nil &&
-		req.Status.FailureTime.Before(certIssuingCond.LastTransitionTime) && crReadyCond.Reason == cmapi.CertificateRequestReasonFailed {
+	if internalcertificates.FailedRequestIsFromPreviousIssuance(req, certIssuingCond) {
 		log.V(logf.InfoLevel).Info("Found a failed CertificateRequest from previous issuance, waiting for it to be deleted...")
+		return nil
+	}
+
+	// The same for a request that failed without saying so. Waiting rather than
+	// failing is what stops the previous issuance's failure being counted a
+	// second time on the retry the trigger controller has just started.
+	if internalcertificates.IsIncompleteFailure(req) &&
+		internalcertificates.IncompleteFailureIsFromPreviousIssuance(req, certIssuingCond) {
+		log.V(logf.InfoLevel).Info("Found an incomplete CertificateRequest from previous issuance, waiting for it to be deleted...")
 		return nil
 	}
 
@@ -340,19 +345,18 @@ func (c *controller) ProcessItem(ctx context.Context, key types.NamespacedName) 
 
 	if crReadyCond == nil {
 		if req.Status.FailureTime != nil {
-			// The CertificateRequest has a failureTime but no Ready condition.
-			// This is not reachable via the in-tree issuers, which always set
-			// both in the same update, but can happen with an external issuer
-			// writing failureTime and the Ready condition in separate updates,
-			// or with a partially applied status. Neither this controller nor
-			// the requestmanager controller can make progress from this state
-			// (the requestmanager only cleans up a CertificateRequest whose
-			// Ready condition reason is Failed), so surface it loudly rather
-			// than waiting silently forever.
-			message := fmt.Sprintf("CertificateRequest %q has a failureTime set but no Ready condition; issuance is stalled. Delete the CertificateRequest to retry.", req.Name)
-			log.V(logf.ErrorLevel).Info(message)
-			c.recorder.Event(crt, corev1.EventTypeWarning, reasonStalled, message)
-			return nil
+			// A failureTime with no Ready condition. The in-tree issuers set
+			// both in one update, but an external issuer writing them
+			// separately can stop between them. #9128 made this visible;
+			// failing the issuance is what hands it to the trigger
+			// controller's backoff, after which the requestmanager controller
+			// replaces the request.
+			return c.failIssueCertificate(ctx, log, crt, &cmapi.CertificateRequestCondition{
+				Type:    cmapi.CertificateRequestConditionReady,
+				Status:  cmmeta.ConditionFalse,
+				Reason:  reasonStalled,
+				Message: fmt.Sprintf("CertificateRequest %s/%s (UID %s) has a failureTime but no Ready condition", req.Namespace, req.Name, req.UID),
+			})
 		}
 		log.V(logf.DebugLevel).Info("CertificateRequest does not have Ready condition, waiting...")
 		return nil
@@ -539,7 +543,8 @@ func (c *controller) updateOrApplyStatus(ctx context.Context, crt *cmapi.Certifi
 		}
 
 		return internalcertificates.ApplyStatus(ctx, c.client, c.fieldManager, &cmapi.Certificate{
-			ObjectMeta: metav1.ObjectMeta{Namespace: crt.Namespace, Name: crt.Name},
+			Namespace: crt.Namespace,
+			Name:      crt.Name,
 			Status: cmapi.CertificateStatus{
 				Revision:               crt.Status.Revision,
 				LastFailureTime:        crt.Status.LastFailureTime,

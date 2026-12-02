@@ -26,6 +26,7 @@ import (
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
 	"github.com/cert-manager/cert-manager/internal/apis/config/shared"
+	"github.com/cert-manager/cert-manager/internal/buildinfo"
 	"github.com/cert-manager/cert-manager/internal/kube"
 	cmscheme "github.com/cert-manager/cert-manager/pkg/client/clientset/versioned/scheme"
 	"github.com/cert-manager/cert-manager/pkg/controller/cainjector"
@@ -65,10 +66,16 @@ const (
 	defaultReadHeaderTimeout = 32 * time.Second
 )
 
+// The metrics endpoint serves the controller-runtime registry, so register the
+// build info metric there once, when the package is loaded.
+func init() {
+	ctrlmetrics.Registry.MustRegister(buildinfo.NewCollector())
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
+}
+
 func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
-	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
 	restConfig := util.RestConfigWithUserAgent(ctrl.GetConfigOrDie(), "cainjector")
 	kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
 
@@ -84,6 +91,9 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	metricsServerOptions, err := buildMetricsServerOptions(opts, metricsServerCertificateSource)
 	if err != nil {
 		return err
+	}
+	if err := authority.RegisterMetrics(ctrlmetrics.Registry); err != nil {
+		return fmt.Errorf("error registering dynamic serving certificate metrics: %w", err)
 	}
 
 	scheme := runtime.NewScheme()
@@ -314,6 +324,7 @@ func buildCertificateSource(tlsConfig shared.TLSConfig, restCfg *rest.Config) cm
 				SecretNamespace: tlsConfig.Dynamic.SecretNamespace,
 				SecretName:      tlsConfig.Dynamic.SecretName,
 				SecretLabels:    map[string]string{"app.kubernetes.io/managed-by": "cert-manager-cainjector"},
+				Server:          "metrics",
 				LeafDuration:    tlsConfig.Dynamic.LeafDuration,
 				RESTConfig:      restCfg,
 			},
