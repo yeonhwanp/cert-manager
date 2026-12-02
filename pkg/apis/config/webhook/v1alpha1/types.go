@@ -51,11 +51,11 @@ type WebhookConfiguration struct {
 	APIServerHost string `json:"apiServerHost,omitempty"`
 
 	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
-	// Unset uses AP&F when enabled and falls back to 20/50 otherwise; explicit values
-	// must be set together with kubernetesAPIBurst to -1 or >= 1.
+	// If unset, client-side rate limiting is disabled when API Priority and Fairness
+	// is enabled, and is 20 QPS / 50 burst otherwise. -1 disables client-side rate limiting.
 	KubernetesAPIQPS *float32 `json:"kubernetesAPIQPS,omitempty"`
 
-	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver.
+	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver
 	KubernetesAPIBurst *int32 `json:"kubernetesAPIBurst,omitempty"`
 
 	// enablePprof configures whether pprof is enabled.

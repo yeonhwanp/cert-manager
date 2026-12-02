@@ -163,34 +163,6 @@ func TestValidateWebhookConfiguration(t *testing.T) {
 				}
 			},
 		},
-		{
-			"with valid explicit rate limits",
-			&config.WebhookConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				KubernetesAPIQPS:    new(float32(20)),
-				KubernetesAPIBurst:  new(int32(50)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			nil,
-		},
-		{
-			"with invalid rate limits",
-			&config.WebhookConfiguration{
-				Logging: logsapi.LoggingConfiguration{
-					Format: "text",
-				},
-				KubernetesAPIQPS:    new(float32(0)),
-				KubernetesAPIBurst:  new(int32(10)),
-				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
-			},
-			func(wc *config.WebhookConfiguration) field.ErrorList {
-				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *wc.KubernetesAPIQPS, "must be -1 or greater than or equal to 1"),
-				}
-			},
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

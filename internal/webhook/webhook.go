@@ -52,10 +52,7 @@ func NewCertManagerWebhookServer(ctx context.Context, log logr.Logger, opts conf
 	if err != nil {
 		return nil, err
 	}
-
-	if err := kube.ConfigureRateLimits(ctx, log, restcfg, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
-		return nil, err
-	}
+	kube.ConfigureRateLimits(ctx, restcfg, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
 
 	cl, err := kubernetes.NewForConfig(restcfg)
 	if err != nil {

@@ -31,7 +31,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -54,30 +53,18 @@ const (
 	prometheusMetricsServerMaxHeaderBytes = 1 << 20 // 1 MiB
 )
 
-// defaultRESTClientDurationBuckets matches Kubernetes core controllers and controller-runtime.
-var (
-	defaultRESTClientDurationBuckets = []float64{0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0}
-	clientGoRateLimiterLatency       = &rateLimiterLatencyAdapter{}
-)
+// restClientRateLimiterLatency is package-level because client-go only
+// accepts a single, global metrics adapter.
+var restClientRateLimiterLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	Name:    "rest_client_rate_limiter_duration_seconds",
+	Help:    "Client side rate limiter latency in seconds. Broken down by verb, and host.",
+	Buckets: []float64{0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0},
+}, []string{"verb", "host"})
 
-type rateLimiterLatencyAdapter struct {
-	metric atomic.Pointer[prometheus.HistogramVec]
-}
+type rateLimiterLatencyAdapter struct{}
 
-func (a *rateLimiterLatencyAdapter) Observe(_ context.Context, verb string, u url.URL, latency time.Duration) {
-	if m := a.metric.Load(); m != nil {
-		m.WithLabelValues(verb, u.Host).Observe(latency.Seconds())
-	}
-}
-
-// RegisterClientGoMetrics wires client-go's global RateLimiterLatency hook to
-// the Prometheus histogram exposed by cert-manager's Metrics registry.
-// Callers should invoke this at process initialization before creating REST
-// clients; it is safe to call more than once.
-func RegisterClientGoMetrics() {
-	clientmetrics.Register(clientmetrics.RegisterOpts{
-		RateLimiterLatency: clientGoRateLimiterLatency,
-	})
+func (rateLimiterLatencyAdapter) Observe(_ context.Context, verb string, u url.URL, latency time.Duration) {
+	restClientRateLimiterLatency.WithLabelValues(verb, u.Host).Observe(latency.Seconds())
 }
 
 // Metrics is designed to be a shared object for updating the metrics exposed
@@ -95,7 +82,6 @@ type Metrics struct {
 	venafiOAuthTokenRequestDurationSecs prometheus.Histogram
 	controllerSyncCallCount             *prometheus.CounterVec
 	controllerSyncErrorCount            *prometheus.CounterVec
-	restClientRateLimiterLatency        *prometheus.HistogramVec
 	challengeCollector                  prometheus.Collector
 	certificateCollector                prometheus.Collector
 	issuerCollector                     prometheus.Collector
@@ -224,21 +210,9 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 			},
 			[]string{"controller"},
 		)
-
-		restClientRateLimiterLatency = prometheus.NewHistogramVec(
-			prometheus.HistogramOpts{
-				Name:    "rest_client_rate_limiter_duration_seconds",
-				Help:    "Client side rate limiter latency in seconds. Broken down by verb, and host.",
-				Buckets: defaultRESTClientDurationBuckets,
-			},
-			[]string{"verb", "host"},
-		)
 	)
 
-	// Wire client-go's global rate limiter latency metric hook to the histogram
-	// exposed by this controller's Prometheus registry.
-	clientGoRateLimiterLatency.metric.Store(restClientRateLimiterLatency)
-	RegisterClientGoMetrics()
+	clientmetrics.Register(clientmetrics.RegisterOpts{RateLimiterLatency: rateLimiterLatencyAdapter{}})
 
 	// Create Registry and register the recommended collectors
 	registry := prometheus.NewRegistry()
@@ -260,7 +234,6 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 		venafiOAuthTokenRequestDurationSecs: venafiOAuthTokenRequestDurationSecs,
 		controllerSyncCallCount:             controllerSyncCallCount,
 		controllerSyncErrorCount:            controllerSyncErrorCount,
-		restClientRateLimiterLatency:        restClientRateLimiterLatency,
 	}
 
 	return m
@@ -297,7 +270,7 @@ func (m *Metrics) NewServer(ln net.Listener) *http.Server {
 	m.registry.MustRegister(m.acmeClientRequestCount)
 	m.registry.MustRegister(m.controllerSyncCallCount)
 	m.registry.MustRegister(m.controllerSyncErrorCount)
-	m.registry.MustRegister(m.restClientRateLimiterLatency)
+	m.registry.MustRegister(restClientRateLimiterLatency)
 
 	if m.challengeCollector != nil {
 		m.registry.MustRegister(m.challengeCollector)

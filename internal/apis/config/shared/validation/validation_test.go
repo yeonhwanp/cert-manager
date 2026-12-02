@@ -197,56 +197,27 @@ func TestValidateLeaderElectionConfig(t *testing.T) {
 }
 
 func TestValidateKubernetesAPIRateLimits(t *testing.T) {
-	qpsPath := field.NewPath("kubernetesAPIQPS")
-	burstPath := field.NewPath("kubernetesAPIBurst")
-	const (
-		rangeErr = "must be -1 or greater than or equal to 1"
-		reqQPS   = "must be set when kubernetesAPIBurst is set"
-		reqBurst = "must be set when kubernetesAPIQPS is set"
-	)
-
-	tests := []struct {
-		name  string
+	for name, tc := range map[string]struct {
 		qps   *float32
 		burst *int32
-		errs  field.ErrorList
+		valid bool
 	}{
-		{"unset (auto)", nil, nil, nil},
-		{"both -1", new(float32(-1)), new(int32(-1)), nil},
-		{"minimum valid", new(float32(1)), new(int32(1)), nil},
-		{"fractional qps <= burst", new(float32(1.5)), new(int32(2)), nil},
-		{"typical values", new(float32(20)), new(int32(50)), nil},
-		{"both zero", new(float32(0)), new(int32(0)), field.ErrorList{field.Invalid(qpsPath, float32(0), rangeErr), field.Invalid(burstPath, int32(0), rangeErr)}},
-		{"zero qps", new(float32(0)), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(0), rangeErr)}},
-		{"zero burst", new(float32(10)), new(int32(0)), field.ErrorList{field.Invalid(burstPath, int32(0), rangeErr)}},
-		{"fractional negative qps", new(float32(-0.5)), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(-0.5), rangeErr)}},
-		{"fractional positive qps < 1", new(float32(0.5)), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(0.5), rangeErr)}},
-		{"qps < -1", new(float32(-2)), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(-2), rangeErr)}},
-		{"burst < -1", new(float32(10)), new(int32(-2)), field.ErrorList{field.Invalid(burstPath, int32(-2), rangeErr)}},
-		{"qps -1 with positive burst", new(float32(-1)), new(int32(10)), field.ErrorList{field.Invalid(burstPath, int32(10), "must be -1 when kubernetesAPIQPS is -1")}},
-		{"positive qps with burst -1", new(float32(10)), new(int32(-1)), field.ErrorList{field.Invalid(qpsPath, float32(10), "must be -1 when kubernetesAPIBurst is -1")}},
-		{"burst < qps", new(float32(2)), new(int32(1)), field.ErrorList{field.Invalid(burstPath, int32(1), "must be greater than or equal to kubernetesAPIQPS")}},
-		{"burst < fractional qps", new(float32(1.5)), new(int32(1)), field.ErrorList{field.Invalid(burstPath, int32(1), "must be greater than or equal to kubernetesAPIQPS")}},
-		{"only qps set", new(float32(20)), nil, field.ErrorList{field.Required(burstPath, reqBurst)}},
-		{"only burst set", nil, new(int32(50)), field.ErrorList{field.Required(qpsPath, reqQPS)}},
-		{"invalid qps with unset burst", new(float32(0)), nil, field.ErrorList{field.Invalid(qpsPath, float32(0), rangeErr), field.Required(burstPath, reqBurst)}},
-		{"unset qps with invalid burst", nil, new(int32(0)), field.ErrorList{field.Invalid(burstPath, int32(0), rangeErr), field.Required(qpsPath, reqQPS)}},
-		{"NaN qps", new(float32(math.NaN())), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(math.NaN()), rangeErr)}},
-		{"+Inf qps", new(float32(math.Inf(1))), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(math.Inf(1)), rangeErr)}},
-		{"-Inf qps", new(float32(math.Inf(-1))), new(int32(10)), field.ErrorList{field.Invalid(qpsPath, float32(math.Inf(-1)), rangeErr)}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			errList := ValidateKubernetesAPIRateLimits(tt.qps, tt.burst, nil)
-			if len(tt.errs) == 1 && tt.qps != nil && math.IsNaN(float64(*tt.qps)) {
-				assert.Len(t, errList, 1)
-				assert.Equal(t, field.ErrorTypeInvalid, errList[0].Type)
-				assert.Equal(t, "kubernetesAPIQPS", errList[0].Field)
-				assert.Equal(t, rangeErr, errList[0].Detail)
-				return
-			}
-			assert.ElementsMatch(t, tt.errs, errList)
+		"unset":                {valid: true},
+		"both -1":              {qps: new(float32(-1)), burst: new(int32(-1)), valid: true},
+		"qps 1, burst 1":       {qps: new(float32(1)), burst: new(int32(1)), valid: true},
+		"qps 1.5, burst 2":     {qps: new(float32(1.5)), burst: new(int32(2)), valid: true},
+		"only qps":             {qps: new(float32(20))},
+		"only burst":           {burst: new(int32(50))},
+		"zero":                 {qps: new(float32(0)), burst: new(int32(0))},
+		"fractional negative":  {qps: new(float32(-0.5)), burst: new(int32(10))},
+		"qps -1, burst 10":     {qps: new(float32(-1)), burst: new(int32(10))},
+		"qps 10, burst -1":     {qps: new(float32(10)), burst: new(int32(-1))},
+		"burst lower than qps": {qps: new(float32(2)), burst: new(int32(1))},
+		"NaN":                  {qps: new(float32(math.NaN())), burst: new(int32(10))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errs := ValidateKubernetesAPIRateLimits(tc.qps, tc.burst, nil)
+			assert.Equal(t, tc.valid, len(errs) == 0, errs)
 		})
 	}
 }

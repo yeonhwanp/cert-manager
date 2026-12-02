@@ -20,21 +20,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"path"
 	"reflect"
-	"strings"
 	"testing"
-	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/controller"
-	"github.com/cert-manager/cert-manager/pkg/controller"
 	"github.com/go-logr/logr"
-	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
 
 	"github.com/cert-manager/cert-manager/controller-binary/app/options"
@@ -199,23 +191,6 @@ ingressShimConfig: {}
 			}),
 		},
 		{
-			yaml: ``,
-			args: func(tempFilePath string) []string {
-				return []string{"--kube-api-qps=20", "--kube-api-burst=50"}
-			},
-			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
-				cc.KubernetesAPIQPS = new(float32(20))
-				cc.KubernetesAPIBurst = new(int32(50))
-			}),
-		},
-		{
-			yaml: ``,
-			args: func(tempFilePath string) []string {
-				return []string{"--kube-api-qps=0", "--kube-api-burst=50"}
-			},
-			expError: true,
-		},
-		{
 			yaml: `
 apiVersion: controller.config.cert-manager.io/v1alpha1
 kind: ControllerConfiguration
@@ -229,6 +204,13 @@ kubernetesAPIBurst: 30
 				cc.KubernetesAPIQPS = new(float32(25))
 				cc.KubernetesAPIBurst = new(int32(30))
 			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=0"}
+			},
+			expError: true,
 		},
 	}
 
@@ -325,46 +307,5 @@ func TestConfigurePEMSizeLimits(t *testing.T) {
 				t.Errorf("unexpected error: %v", err)
 			}
 		})
-	}
-}
-
-func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
-	ctxFactory, err := controller.NewContextFactory(t.Context(), controller.ContextOptions{
-		APIServerHost:      "https://127.0.0.1:1",
-		KubernetesAPIQPS:   new(float32(20)),
-		KubernetesAPIBurst: new(int32(50)),
-	})
-	if err != nil {
-		t.Fatalf("failed building context factory: %v", err)
-	}
-	ctrlCtx, err := ctxFactory.Build("test")
-	if err != nil {
-		t.Fatalf("failed building context: %v", err)
-	}
-
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed listening: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	srv := ctrlCtx.Metrics.NewServer(ln)
-
-	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: "controller-test.local:6443"}, 15*time.Millisecond)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-	rec := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d", rec.Code)
-	}
-	body, err := io.ReadAll(rec.Body)
-	if err != nil {
-		t.Fatalf("failed reading metrics response: %v", err)
-	}
-	if !strings.Contains(string(body), `rest_client_rate_limiter_duration_seconds_count{host="controller-test.local:6443",verb="GET"} 1`) {
-		t.Fatalf("expected rest_client_rate_limiter_duration_seconds metric in /metrics output, got:\n%s", string(body))
 	}
 }

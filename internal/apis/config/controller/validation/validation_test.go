@@ -53,8 +53,6 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)),
-				KubernetesAPIQPS:    new(float32(1)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			nil,
@@ -170,7 +168,7 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 		},
 		{
-			"with invalid kube-api-burst config below -1",
+			"with invalid kube-api-burst config",
 			&config.ControllerConfiguration{
 				Logging: logsapi.LoggingConfiguration{
 					Format: "text",
@@ -184,12 +182,12 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIBurst"), *cc.KubernetesAPIBurst, "must be -1 or greater than or equal to 1"),
+					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
 				}
 			},
 		},
 		{
-			"with invalid kube-api-burst config lower than qps",
+			"with invalid kube-api-burst config",
 			&config.ControllerConfiguration{
 				Logging: logsapi.LoggingConfiguration{
 					Format: "text",
@@ -197,18 +195,18 @@ func TestValidateControllerConfiguration(t *testing.T) {
 				IngressShimConfig: config.IngressShimConfig{
 					DefaultIssuerKind: "Issuer",
 				},
-				KubernetesAPIBurst:  new(int32(1)), // Must be greater than or equal to KubernetesAPIQPS
+				KubernetesAPIBurst:  new(int32(1)), // Must be greater than KubernetesAPIQPS
 				KubernetesAPIQPS:    new(float32(2)),
 				PEMSizeLimitsConfig: validPEMSizeLimitsConfig(),
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIBurst"), *cc.KubernetesAPIBurst, "must be greater than or equal to kubernetesAPIQPS"),
+					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
 				}
 			},
 		},
 		{
-			"with invalid kube-api-qps config below -1",
+			"with invalid kube-api-qps config",
 			&config.ControllerConfiguration{
 				Logging: logsapi.LoggingConfiguration{
 					Format: "text",
@@ -222,7 +220,7 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "must be -1 or greater than or equal to 1"),
+					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
 				}
 			},
 		},

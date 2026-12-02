@@ -17,8 +17,6 @@ limitations under the License.
 package validation
 
 import (
-	"math"
-
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	shared "github.com/cert-manager/cert-manager/internal/apis/config/shared"
@@ -75,68 +73,19 @@ func ValidateLeaderElectionConfig(leaderElectionConfig *shared.LeaderElectionCon
 	return allErrors
 }
 
-// ValidateKubernetesAPIRateLimits validates the optional kubernetesAPIQPS and
-// kubernetesAPIBurst configuration fields.
-//
-// Valid configurations are:
-//   - both nil (Auto mode: unlimited when AP&F is detected, 20/50 fallback otherwise),
-//   - both -1 (explicitly disable client-side rate limiting), or
-//   - both set with qps >= 1 and burst >= qps.
+// ValidateKubernetesAPIRateLimits accepts unset values, -1 for both, or qps >= 1 with burst >= qps.
 func ValidateKubernetesAPIRateLimits(qps *float32, burst *int32, fldPath *field.Path) field.ErrorList {
-	var allErrors field.ErrorList
-
-	if qps == nil && burst == nil {
-		return allErrors
+	switch {
+	case qps == nil && burst == nil:
+		return nil
+	case qps == nil:
+		return field.ErrorList{field.Required(fldPath.Child("kubernetesAPIQPS"), "must be set when kubernetesAPIBurst is set")}
+	case burst == nil:
+		return field.ErrorList{field.Required(fldPath.Child("kubernetesAPIBurst"), "must be set when kubernetesAPIQPS is set")}
+	case *qps == -1 && *burst == -1:
+		return nil
+	case !(*qps >= 1) || float32(*burst) < *qps:
+		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIQPS"), *qps, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS")}
 	}
-
-	qpsPath := fldPath.Child("kubernetesAPIQPS")
-	burstPath := fldPath.Child("kubernetesAPIBurst")
-
-	qpsValid := true
-	if qps != nil {
-		q := float64(*qps)
-		if math.IsNaN(q) || math.IsInf(q, 0) || (*qps != -1 && *qps < 1) {
-			allErrors = append(allErrors, field.Invalid(qpsPath, *qps, "must be -1 or greater than or equal to 1"))
-			qpsValid = false
-		}
-	}
-
-	burstValid := true
-	if burst != nil {
-		if *burst != -1 && *burst < 1 {
-			allErrors = append(allErrors, field.Invalid(burstPath, *burst, "must be -1 or greater than or equal to 1"))
-			burstValid = false
-		}
-	}
-
-	if qps == nil {
-		allErrors = append(allErrors, field.Required(qpsPath, "must be set when kubernetesAPIBurst is set"))
-		return allErrors
-	}
-	if burst == nil {
-		allErrors = append(allErrors, field.Required(burstPath, "must be set when kubernetesAPIQPS is set"))
-		return allErrors
-	}
-
-	if !qpsValid || !burstValid {
-		return allErrors
-	}
-
-	if *qps == -1 && *burst == -1 {
-		return allErrors
-	}
-	if *qps == -1 {
-		allErrors = append(allErrors, field.Invalid(burstPath, *burst, "must be -1 when kubernetesAPIQPS is -1"))
-		return allErrors
-	}
-	if *burst == -1 {
-		allErrors = append(allErrors, field.Invalid(qpsPath, *qps, "must be -1 when kubernetesAPIBurst is -1"))
-		return allErrors
-	}
-
-	if float64(*burst) < float64(*qps) {
-		allErrors = append(allErrors, field.Invalid(burstPath, *burst, "must be greater than or equal to kubernetesAPIQPS"))
-	}
-
-	return allErrors
+	return nil
 }

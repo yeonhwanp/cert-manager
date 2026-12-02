@@ -17,53 +17,44 @@ limitations under the License.
 package util
 
 import (
+	"fmt"
 	"strconv"
 
 	"github.com/spf13/pflag"
 )
 
-// AddKubernetesAPIRateLimitFlags registers optional --kube-api-qps and
-// --kube-api-burst flags that only write into the target pointers when passed.
+// AddKubernetesAPIRateLimitFlags registers --kube-api-qps and --kube-api-burst,
+// which only set their targets when passed, so unset can be told apart from any value.
 func AddKubernetesAPIRateLimitFlags(fs *pflag.FlagSet, qps **float32, burst **int32) {
-	fs.Var(&optionalFloat32{target: qps}, "kube-api-qps",
-		"Maximum queries-per-second sent to the Kubernetes apiserver. "+
-			"Unset uses AP&F when enabled and falls back to 20/50 otherwise; set both flags to -1 or >= 1.")
-	fs.Var(&optionalInt32{target: burst}, "kube-api-burst",
-		"Maximum burst of requests sent to the Kubernetes apiserver. Must be set together with --kube-api-qps.")
+	fs.Var(&optional[float32]{qps, func(s string) (float32, error) {
+		f, err := strconv.ParseFloat(s, 32)
+		return float32(f), err
+	}}, "kube-api-qps", "indicates the maximum queries-per-second requests to the Kubernetes apiserver")
+	fs.Var(&optional[int32]{burst, func(s string) (int32, error) {
+		i, err := strconv.ParseInt(s, 0, 32)
+		return int32(i), err
+	}}, "kube-api-burst", "the maximum burst queries-per-second of requests sent to the Kubernetes apiserver")
 }
 
-type optionalFloat32 struct{ target **float32 }
+type optional[T float32 | int32] struct {
+	target **T
+	parse  func(string) (T, error)
+}
 
-func (v *optionalFloat32) Type() string { return "float32" }
-func (v *optionalFloat32) String() string {
-	if *v.target == nil {
+func (o *optional[T]) Type() string { return fmt.Sprintf("%T", *new(T)) }
+
+func (o *optional[T]) String() string {
+	if *o.target == nil {
 		return ""
 	}
-	return strconv.FormatFloat(float64(**v.target), 'g', -1, 32)
+	return fmt.Sprint(**o.target)
 }
-func (v *optionalFloat32) Set(s string) error {
-	p, err := strconv.ParseFloat(s, 32)
+
+func (o *optional[T]) Set(s string) error {
+	v, err := o.parse(s)
 	if err != nil {
 		return err
 	}
-	*v.target = new(float32(p))
-	return nil
-}
-
-type optionalInt32 struct{ target **int32 }
-
-func (v *optionalInt32) Type() string { return "int32" }
-func (v *optionalInt32) String() string {
-	if *v.target == nil {
-		return ""
-	}
-	return strconv.FormatInt(int64(**v.target), 10)
-}
-func (v *optionalInt32) Set(s string) error {
-	p, err := strconv.ParseInt(s, 0, 32)
-	if err != nil {
-		return err
-	}
-	*v.target = new(int32(p))
+	*o.target = &v
 	return nil
 }

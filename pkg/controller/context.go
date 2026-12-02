@@ -138,14 +138,11 @@ type ContextOptions struct {
 	// and authenticate to the API server.
 	Kubeconfig string
 
-	// KubernetesAPIQPS is the optional maximum QPS to the API server from
-	// reconciler clients. When nil (along with KubernetesAPIBurst), client-side
-	// rate limiting is disabled when AP&F is detected and falls back to 20/50
-	// otherwise.
+	// Kubernetes API QPS is the value of the maximum QPS to the API server from
+	// clients.
 	KubernetesAPIQPS *float32
 
-	// KubernetesAPIBurst is the optional maximum burst for throttle. Must be
-	// set together with KubernetesAPIQPS.
+	// KubernetesAPIBurst is the value of the Maximum burst for throttle.
 	KubernetesAPIBurst *int32
 
 	// Namespace is the namespace to operate within.
@@ -266,16 +263,8 @@ type SchedulerOptions struct {
 // configured with a User Agent built from the component name.
 type ContextFactory struct {
 	// baseRestConfig is the base Kubernetes REST config that can authenticate to
-	// the Kubernetes API server for reconcilers.
+	// the Kubernetes API server.
 	baseRestConfig *rest.Config
-
-	// leaderElectionRestConfig is a copy of baseRestConfig with its own private
-	// rate limiter budget so lease renewals cannot be starved by reconcilers.
-	leaderElectionRestConfig *rest.Config
-
-	// eventRestConfig is a copy of baseRestConfig with an independent rate
-	// limiter budget for event recording sinks.
-	eventRestConfig *rest.Config
 
 	// log is the factory logger which is used to construct event broadcasters.
 	log logr.Logger
@@ -286,9 +275,8 @@ type ContextFactory struct {
 
 // NewContextFactory builds a ContextFactory that builds controller Contexts
 // that have been configured for that components User Agent.
-// All resulting reconciler Contexts share the same RateLimiter when client-side
-// rate limiting is active, while leader election and event recording use
-// independent budgets.
+// All resulting Context's and clients contain the same RateLimiter and
+// corresponding QPS and Burst buckets.
 func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactory, error) {
 	// Load the users Kubernetes config
 	restConfig, err := kube.BuildClientConfig(opts.APIServerHost, opts.Kubeconfig)
@@ -297,16 +285,7 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 	}
 	restConfig = util.RestConfigWithUserAgent(restConfig)
 	log := logf.FromContext(ctx)
-
-	if err := kube.ConfigureRateLimits(ctx, log, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
-		return nil, err
-	}
-
-	leaderElectionRestConfig := kube.LeaderElectionRESTConfig(restConfig)
-	eventRestConfig := kube.EventRecordingRESTConfig(restConfig)
-
-	clock := clock.RealClock{}
-	metrics := metrics.New(log, clock)
+	kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
 
 	clients, err := buildClients(restConfig, opts)
 	if err != nil {
@@ -337,11 +316,12 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 
 	gwSharedInformerFactory := gwinformers.NewSharedInformerFactoryWithOptions(clients.gwClient, resyncPeriod, gwinformers.WithNamespace(opts.Namespace))
 
+	clock := clock.RealClock{}
+	metrics := metrics.New(log, clock)
+
 	return &ContextFactory{
-		baseRestConfig:           restConfig,
-		leaderElectionRestConfig: leaderElectionRestConfig,
-		eventRestConfig:          eventRestConfig,
-		log:                      log,
+		baseRestConfig: restConfig,
+		log:            log,
 		ctx: &Context{
 			RootContext:                            ctx,
 			KubeSharedInformerFactory:              kubeSharedInformerFactory,
@@ -375,12 +355,23 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 		return nil, err
 	}
 
-	// Create event broadcaster backed by its own rate limiter budget so event
-	// storms and reconciler traffic cannot starve each other.
-	recorder, err := c.buildEventRecorder(scheme, component...)
+	// Create event broadcaster.
+	// Add cert-manager types to the default Kubernetes Scheme so Events can be
+	// logged properly.
+
+	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
+	// Events get their own rate limiter, so that event storms and reconcilers
+	// cannot starve each other.
+	eventConfig := rest.CopyConfig(restConfig)
+	eventConfig.RateLimiter = nil
+	eventClient, err := clientv1.NewForConfig(eventConfig)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("error creating event client: %w", err)
 	}
+	eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: eventClient.Events("")})
+	recorder := eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: util.PrefixFromUserAgent(restConfig.UserAgent)})
 
 	ctx := *c.ctx
 	ctx.FieldManager = util.PrefixFromUserAgent(restConfig.UserAgent)
@@ -392,51 +383,6 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 	ctx.Recorder = recorder
 
 	return &ctx, nil
-}
-
-// BuildLeaderElection builds a Context for leader election whose Kubernetes
-// client uses its own private rate limiter budget, isolated from reconciler
-// traffic.
-func (c *ContextFactory) BuildLeaderElection() (*Context, error) {
-	restConfig := util.RestConfigWithUserAgent(c.leaderElectionRestConfig, "leader-election")
-
-	scheme := runtime.NewScheme()
-	utilruntime.Must(kscheme.AddToScheme(scheme))
-	utilruntime.Must(cmscheme.AddToScheme(scheme))
-	utilruntime.Must(gwscheme.AddToScheme(scheme))
-
-	kubeClient, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		return nil, fmt.Errorf("error creating leader election kubernetes client: %w", err)
-	}
-
-	recorder, err := c.buildEventRecorder(scheme, "leader-election")
-	if err != nil {
-		return nil, err
-	}
-
-	ctx := *c.ctx
-	ctx.FieldManager = util.PrefixFromUserAgent(restConfig.UserAgent)
-	ctx.RESTConfig = restConfig
-	ctx.Scheme = scheme
-	ctx.Client = kubeClient
-	ctx.Recorder = recorder
-
-	return &ctx, nil
-}
-
-func (c *ContextFactory) buildEventRecorder(scheme *runtime.Scheme, component ...string) (record.EventRecorder, error) {
-	eventRestConfig := util.RestConfigWithUserAgent(c.eventRestConfig, component...)
-	eventClient, err := clientv1.NewForConfig(eventRestConfig)
-	if err != nil {
-		return nil, fmt.Errorf("error creating event client: %w", err)
-	}
-
-	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
-	eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: eventClient.Events("")})
-	return eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: util.PrefixFromUserAgent(eventRestConfig.UserAgent)}), nil
 }
 
 // contextClients is a helper struct containing API clients.

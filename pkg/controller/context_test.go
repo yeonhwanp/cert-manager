@@ -17,14 +17,17 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	flowcontrolapi "k8s.io/api/flowcontrol/v1"
+	"k8s.io/client-go/rest"
+
+	"github.com/cert-manager/cert-manager/internal/kube"
 )
 
 func Test_NewContextFactory(t *testing.T) {
@@ -33,83 +36,120 @@ func Test_NewContextFactory(t *testing.T) {
 		KubernetesAPIQPS:   new(float32(10)),
 		KubernetesAPIBurst: new(int32(10)),
 	})
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
-	// Reconciler contexts share one RateLimiter; leader election and event recording get separate budgets.
+	// Ensure a single RateLimiter is preserved across Contexts.
 	ctx1, err := ctxFactory.Build("test-1")
-	require.NoError(t, err)
+	assert.NoError(t, err)
 	ctx2, err := ctxFactory.Build("test-2")
-	require.NoError(t, err)
-	leaderCtx, err := ctxFactory.BuildLeaderElection()
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
 	assert.NotNil(t, ctx1.RESTConfig.RateLimiter)
 	assert.Same(t, ctx1.RESTConfig.RateLimiter, ctx2.RESTConfig.RateLimiter)
-	assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-	assert.NotSame(t, ctx1.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
-	assert.NotNil(t, ctxFactory.eventRestConfig.RateLimiter)
-	assert.NotSame(t, ctx1.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
-	assert.NotSame(t, leaderCtx.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
 }
 
-func Test_NewContextFactory_RateLimiting(t *testing.T) {
-	cases := []struct {
-		name      string
-		apf       bool
-		qps       *float32
-		burst     *int32
-		expQPS    float32
-		expBurst  int
-		expProbes int32
-		expErr    bool
+func Test_NewContextFactory_RateLimits(t *testing.T) {
+	closed := httptest.NewServer(nil)
+	closed.Close()
+	for name, tc := range map[string]struct {
+		apf          *bool // nil means the AP&F probe fails
+		qps          *float32
+		burst        *int32
+		expQPS       float32
+		expRateLimit bool
 	}{
-		{name: "explicit honored despite APF", apf: true, qps: new(float32(15)), burst: new(int32(30)), expQPS: 15, expBurst: 30},
-		{name: "explicit -1 without APF", apf: false, qps: new(float32(-1)), burst: new(int32(-1)), expQPS: -1, expBurst: -1},
-		{name: "unset with APF", apf: true, expQPS: -1, expBurst: -1, expProbes: 1},
-		{name: "unset without APF falls back to 20/50", apf: false, expQPS: 20, expBurst: 50, expProbes: 1},
-		{name: "invalid half-set rejected", qps: new(float32(10)), expErr: true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var probes atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				probes.Add(1)
-				if tc.apf {
-					w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
-				}
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer srv.Close()
-
-			ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{
-				APIServerHost:      srv.URL,
-				KubernetesAPIQPS:   tc.qps,
-				KubernetesAPIBurst: tc.burst,
-			})
-			if tc.expErr {
-				assert.Error(t, err)
-				return
+		"unset, AP&F enabled":        {apf: new(true), expQPS: -1},
+		"unset, AP&F disabled":       {apf: new(false), expQPS: 20, expRateLimit: true},
+		"unset, probe fails":         {expQPS: 20, expRateLimit: true},
+		"explicit, AP&F enabled":     {apf: new(true), qps: new(float32(10)), burst: new(int32(20)), expQPS: 10, expRateLimit: true},
+		"explicit, probe fails":      {qps: new(float32(10)), burst: new(int32(20)), expQPS: 10, expRateLimit: true},
+		"explicit -1, AP&F disabled": {apf: new(false), qps: new(float32(-1)), burst: new(int32(-1)), expQPS: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := closed.URL
+			if tc.apf != nil {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if *tc.apf {
+						w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "unused-uuid")
+					}
+				}))
+				defer server.Close()
+				host = server.URL
 			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.expProbes, probes.Load())
 
-			reconcilerCtx, err := ctxFactory.Build("reconciler")
-			require.NoError(t, err)
-			leaderCtx, err := ctxFactory.BuildLeaderElection()
-			require.NoError(t, err)
-
-			assert.Equal(t, tc.expQPS, reconcilerCtx.RESTConfig.QPS)
-			assert.Equal(t, tc.expBurst, reconcilerCtx.RESTConfig.Burst)
-			assert.NotNil(t, leaderCtx.RESTConfig.RateLimiter)
-			if tc.expQPS < 0 {
-				assert.Nil(t, reconcilerCtx.RESTConfig.RateLimiter)
-				assert.Nil(t, ctxFactory.eventRestConfig.RateLimiter)
-			} else {
-				assert.NotNil(t, reconcilerCtx.RESTConfig.RateLimiter)
-				assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, leaderCtx.RESTConfig.RateLimiter)
-				assert.NotSame(t, reconcilerCtx.RESTConfig.RateLimiter, ctxFactory.eventRestConfig.RateLimiter)
-			}
+			ctxFactory, err := NewContextFactory(t.Context(), ContextOptions{APIServerHost: host, KubernetesAPIQPS: tc.qps, KubernetesAPIBurst: tc.burst})
+			assert.NoError(t, err)
+			ctx, err := ctxFactory.Build("test")
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expQPS, ctx.RESTConfig.QPS)
+			assert.Equal(t, tc.expRateLimit, ctx.RESTConfig.RateLimiter != nil)
+			assert.Nil(t, kube.LeaderElectionRESTConfig(ctx.RESTConfig).RateLimiter)
 		})
 	}
+}
+
+func Test_isAPFEnabled(t *testing.T) {
+	testCases := []struct {
+		name            string
+		responseHeaders map[string]string
+		statusCode      int
+		expectedEnabled bool
+	}{
+		{
+			name: "APF header present indicates enabled",
+			responseHeaders: map[string]string{
+				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
+			},
+			statusCode:      http.StatusOK,
+			expectedEnabled: true,
+		},
+		{
+			name:            "no APF header indicates disabled",
+			statusCode:      http.StatusOK,
+			expectedEnabled: false,
+		},
+		{
+			name: "APF header present with non-200 status still indicates enabled",
+			responseHeaders: map[string]string{
+				flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID: "unused-uuid",
+			},
+			statusCode:      http.StatusInternalServerError,
+			expectedEnabled: true,
+		},
+		{
+			name:            "no APF header with non-200 status indicates disabled",
+			statusCode:      http.StatusNotFound,
+			expectedEnabled: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				assert.Equal(t, "/livez/ping", req.URL.Path)
+				assert.Equal(t, http.MethodHead, req.Method)
+				for k, v := range tc.responseHeaders {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.statusCode)
+			}))
+			defer server.Close()
+
+			enabled, err := kube.IsAPFEnabled(ctx, &rest.Config{Host: server.URL})
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expectedEnabled, enabled)
+		})
+	}
+}
+
+func Test_isAPFEnabled_invalidHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	enabled, err := kube.IsAPFEnabled(ctx, &rest.Config{Host: "://invalid"})
+	assert.Error(t, err)
+	assert.False(t, enabled)
 }

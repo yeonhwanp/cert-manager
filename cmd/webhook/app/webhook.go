@@ -39,15 +39,12 @@ import (
 
 const componentWebhook = "webhook"
 
-func init() {
-	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
-}
-
 func NewServerCommand(ctx context.Context) *cobra.Command {
 	return newServerCommand(
 		ctx,
 		func(ctx context.Context, webhookConfig *config.WebhookConfiguration) error {
 			log := logf.FromContext(ctx, componentWebhook)
+			ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
 
 			versionInfo := util.VersionInfo()
 			log.Info("starting cert-manager webhook", "version", versionInfo.GitVersion, "git_commit", versionInfo.GitCommit, "go_version", versionInfo.GoVersion, "platform", versionInfo.Platform)

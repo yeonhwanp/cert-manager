@@ -54,10 +54,6 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
-func init() {
-	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
-}
-
 const (
 	// This is intended to mitigate "slowloris" attacks by limiting the time a
 	// deliberately slow client can spend sending HTTP headers.
@@ -72,10 +68,9 @@ const (
 func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
-	restConfig, leaderElectionRestConfig, err := configureRESTConfigs(ctx, ctrl.GetConfigOrDie(), opts)
-	if err != nil {
-		return err
-	}
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
+	restConfig := util.RestConfigWithUserAgent(ctrl.GetConfigOrDie(), "cainjector")
+	kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
 
 	var defaultNamespaces map[string]cache.Config
 	if opts.Namespace != "" {
@@ -146,7 +141,7 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 				},
 			},
 			LeaderElection:                opts.LeaderElectionConfig.Enabled,
-			LeaderElectionConfig:          leaderElectionRestConfig,
+			LeaderElectionConfig:          kube.LeaderElectionRESTConfig(restConfig),
 			LeaderElectionNamespace:       opts.LeaderElectionConfig.Namespace,
 			LeaderElectionID:              "cert-manager-cainjector-leader-election",
 			LeaderElectionReleaseOnCancel: true,
@@ -261,14 +256,6 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func configureRESTConfigs(ctx context.Context, baseConfig *rest.Config, opts *config.CAInjectorConfiguration) (*rest.Config, *rest.Config, error) {
-	restConfig := util.RestConfigWithUserAgent(baseConfig, "cainjector")
-	if err := kube.ConfigureRateLimits(ctx, logf.FromContext(ctx), restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
-		return nil, nil, err
-	}
-	return restConfig, kube.LeaderElectionRESTConfig(restConfig), nil
 }
 
 type runnableNoLeaderElectionFunc func(context.Context) error

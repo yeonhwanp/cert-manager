@@ -448,8 +448,6 @@ config:
     format: text
   leaderElectionConfig:
     namespace: kube-system
-  # Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
-  # set both together to -1 or >= 1 with burst >= QPS).
   kubernetesAPIQPS: 9000
   kubernetesAPIBurst: 9000
   numberOfConcurrentWorkers: 200
@@ -1070,8 +1068,6 @@ kind: WebhookConfiguration
 # This should be uncommented and set as a default by the chart once
 # the apiVersion of WebhookConfiguration graduates beyond v1alpha1.
 securePort: 10250
-# Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
-# set both together to -1 or >= 1 with burst >= QPS).
 kubernetesAPIQPS: 20
 kubernetesAPIBurst: 50
 # Configure the metrics server for TLS
@@ -1609,8 +1605,6 @@ logging:
  format: text
 leaderElectionConfig:
  namespace: kube-system
-# Client-side Kubernetes API rate limits (unset = auto via AP&F with 20/50 fallback;
-# set both together to -1 or >= 1 with burst >= QPS).
 kubernetesAPIQPS: 20
 kubernetesAPIBurst: 50
 # Configure the metrics server for TLS
