@@ -212,6 +212,13 @@ kubernetesAPIBurst: 30
 			},
 			expError: true,
 		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=invalid"}
+			},
+			expError: true,
+		},
 	}
 
 	for i, tc := range tests {

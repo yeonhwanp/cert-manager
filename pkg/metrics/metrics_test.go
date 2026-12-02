@@ -18,6 +18,8 @@ package metrics
 
 import (
 	"fmt"
+	"net"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -146,7 +148,13 @@ certmanager_certificate_challenge_status{domain="example.com",name="test-challen
 }
 
 func Test_restClientRateLimiterLatency(t *testing.T) {
-	New(testr.New(t), fakeclock.NewFakeClock(time.Now()))
+	m := New(testr.New(t), fakeclock.NewFakeClock(time.Now()))
 	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: "example.com"}, time.Second)
-	assert.Equal(t, 1, testutil.CollectAndCount(restClientRateLimiterLatency, "rest_client_rate_limiter_duration_seconds"))
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	defer ln.Close()
+	rec := httptest.NewRecorder()
+	m.NewServer(ln).Handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/metrics", nil))
+	assert.Contains(t, rec.Body.String(), `rest_client_rate_limiter_duration_seconds_count{host="example.com",verb="GET"} 1`)
 }

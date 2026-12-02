@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,13 +73,14 @@ func TestLeaderElectionUnderHardRateLimit(t *testing.T) {
 
 	// Saturate the shared reconciler rate limiter.
 	loadCtx, cancelLoad := context.WithCancel(t.Context())
-	t.Cleanup(cancelLoad)
+	var load sync.WaitGroup
+	t.Cleanup(func() { cancelLoad(); load.Wait() })
 	for range 8 {
-		go func() {
+		load.Go(func() {
 			for loadCtx.Err() == nil {
 				_, _ = reconcilerCtx.Client.CoreV1().Namespaces().Get(loadCtx, "default", metav1.GetOptions{})
 			}
-		}()
+		})
 	}
 
 	lock, err := resourcelock.New(resourcelock.LeasesResourceLock, "default", "test", leaderClient.CoreV1(), leaderClient.CoordinationV1(),
@@ -88,14 +90,14 @@ func TestLeaderElectionUnderHardRateLimit(t *testing.T) {
 	}
 	leCtx, cancelLE := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelLE()
-	var heldSeconds atomic.Int32
+	var elected atomic.Int64
 	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 		Lock:          lock,
 		LeaseDuration: 2 * time.Second,
 		RenewDeadline: time.Second,
 		RetryPeriod:   200 * time.Millisecond,
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(context.Context) {},
+			OnStartedLeading: func(context.Context) { elected.Store(time.Now().UnixNano()) },
 			OnStoppedLeading: func() {
 				if leCtx.Err() == nil {
 					t.Error("lost leadership while the reconciler rate limiter was saturated")
@@ -106,16 +108,11 @@ func TestLeaderElectionUnderHardRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		for leCtx.Err() == nil {
-			if elector.IsLeader() {
-				heldSeconds.Add(1)
-			}
-			time.Sleep(time.Second)
-		}
-	}()
 	elector.Run(leCtx)
-	if held := heldSeconds.Load(); held < 3 {
-		t.Errorf("expected to hold leadership for at least 3s, held it for %ds", held)
+	if elected.Load() == 0 {
+		t.Fatal("never acquired leadership")
+	}
+	if held := time.Since(time.Unix(0, elected.Load())); held < 3*time.Second {
+		t.Errorf("expected to hold leadership for at least 3s, held it for %s", held)
 	}
 }

@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/clock"
 	gwapi "sigs.k8s.io/gateway-api/apis/v1"
 	gwclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
@@ -269,6 +270,10 @@ type ContextFactory struct {
 	// the Kubernetes API server.
 	baseRestConfig *rest.Config
 
+	// eventRateLimiter is shared by all event sinks, separately from the
+	// reconcilers, so that event storms and reconcilers cannot starve each other.
+	eventRateLimiter flowcontrol.RateLimiter
+
 	// log is the factory logger which is used to construct event broadcasters.
 	log logr.Logger
 
@@ -289,6 +294,10 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 	restConfig = util.RestConfigWithUserAgent(restConfig)
 	log := logf.FromContext(ctx)
 	kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
+	var eventRateLimiter flowcontrol.RateLimiter
+	if restConfig.QPS > 0 {
+		eventRateLimiter = flowcontrol.NewTokenBucketRateLimiter(restConfig.QPS, restConfig.Burst)
+	}
 
 	clients, err := buildClients(restConfig, opts)
 	if err != nil {
@@ -323,8 +332,9 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 	metrics := metrics.New(log, clock)
 
 	return &ContextFactory{
-		baseRestConfig: restConfig,
-		log:            log,
+		baseRestConfig:   restConfig,
+		eventRateLimiter: eventRateLimiter,
+		log:              log,
 		ctx: &Context{
 			RootContext:                            ctx,
 			KubeSharedInformerFactory:              kubeSharedInformerFactory,
@@ -365,10 +375,8 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
-	// Events get their own rate limiter, so that event storms and reconcilers
-	// cannot starve each other.
 	eventConfig := rest.CopyConfig(restConfig)
-	eventConfig.RateLimiter = nil
+	eventConfig.RateLimiter = c.eventRateLimiter
 	eventClient, err := clientv1.NewForConfig(eventConfig)
 	if err != nil {
 		return nil, fmt.Errorf("error creating event client: %w", err)

@@ -182,7 +182,7 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
+					field.Invalid(field.NewPath("kubernetesAPIBurst"), *cc.KubernetesAPIBurst, "must be greater than or equal to kubernetesAPIQPS"),
 				}
 			},
 		},
@@ -201,7 +201,7 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
+					field.Invalid(field.NewPath("kubernetesAPIBurst"), *cc.KubernetesAPIBurst, "must be greater than or equal to kubernetesAPIQPS"),
 				}
 			},
 		},
@@ -220,7 +220,7 @@ func TestValidateControllerConfiguration(t *testing.T) {
 			},
 			func(cc *config.ControllerConfiguration) field.ErrorList {
 				return field.ErrorList{
-					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS"),
+					field.Invalid(field.NewPath("kubernetesAPIQPS"), *cc.KubernetesAPIQPS, "must be -1 together with kubernetesAPIBurst, or >= 1"),
 				}
 			},
 		},

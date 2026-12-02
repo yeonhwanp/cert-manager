@@ -177,6 +177,28 @@ logging:
 				cc.Logging.Format = "text"
 			}),
 		},
+		{
+			yaml: `
+apiVersion: cainjector.config.cert-manager.io/v1alpha1
+kind: CAInjectorConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=25"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.CAInjectorConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(25))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=0"}
+			},
+			expError: true,
+		},
 	}
 
 	for i, tc := range tests {

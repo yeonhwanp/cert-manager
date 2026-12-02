@@ -84,8 +84,10 @@ func ValidateKubernetesAPIRateLimits(qps *float32, burst *int32, fldPath *field.
 		return field.ErrorList{field.Required(fldPath.Child("kubernetesAPIBurst"), "must be set when kubernetesAPIQPS is set")}
 	case *qps == -1 && *burst == -1:
 		return nil
-	case !(*qps >= 1) || float32(*burst) < *qps:
-		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIQPS"), *qps, "kubernetesAPIQPS and kubernetesAPIBurst must both be -1, or kubernetesAPIQPS must be >= 1 and kubernetesAPIBurst >= kubernetesAPIQPS")}
+	case !(*qps >= 1):
+		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIQPS"), *qps, "must be -1 together with kubernetesAPIBurst, or >= 1")}
+	case float32(*burst) < *qps:
+		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIBurst"), *burst, "must be greater than or equal to kubernetesAPIQPS")}
 	}
 	return nil
 }
