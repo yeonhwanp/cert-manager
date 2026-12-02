@@ -44,6 +44,7 @@ const componentWebhook = "webhook"
 // build info metric there once, when the package is loaded.
 func init() {
 	ctrlmetrics.Registry.MustRegister(buildinfo.NewCollector())
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
 }
 
 func NewServerCommand(ctx context.Context) *cobra.Command {
@@ -59,7 +60,7 @@ func NewServerCommand(ctx context.Context) *cobra.Command {
 				return fmt.Errorf("failed to configure PEM size limits: %w", err)
 			}
 
-			srv, err := cmwebhook.NewCertManagerWebhookServer(log, *webhookConfig)
+			srv, err := cmwebhook.NewCertManagerWebhookServer(ctx, log, *webhookConfig)
 			if err != nil {
 				return err
 			}

@@ -37,7 +37,9 @@ type ControllerConfiguration struct {
 	// Deprecated: use `kubeConfig` instead.
 	APIServerHost string `json:"apiServerHost,omitempty"`
 
-	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver
+	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
+	// If unset, client-side rate limiting is disabled when API Priority and Fairness
+	// is enabled, and is 20 QPS / 50 burst otherwise. -1 disables client-side rate limiting.
 	// TODO: floats are not recommended. Maybe we should use resource.Quantity? https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/quantity/
 	KubernetesAPIQPS *float32 `json:"kubernetesAPIQPS,omitempty"`
 

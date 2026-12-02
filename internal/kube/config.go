@@ -17,12 +17,23 @@ limitations under the License.
 package kube
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"time"
 
+	flowcontrolapi "k8s.io/api/flowcontrol/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/client-go/transport"
+	"k8s.io/client-go/util/flowcontrol"
+
+	logf "github.com/cert-manager/cert-manager/pkg/logs"
 )
 
 func BuildClientConfig(apiServerHost string, kubeConfig string) (*rest.Config, error) {
@@ -48,4 +59,108 @@ func getKubeConfigGetter(kubeConfig string) clientcmd.KubeconfigGetter {
 
 		return cfg, nil
 	}
+}
+
+// ConfigureRateLimits sets the client-side rate limits of restConfig.
+// Explicit values are always honored, and -1 disables client-side rate limiting.
+// If unset, client-side rate limiting is disabled when the API server has API
+// Priority and Fairness enabled, and falls back to 20 QPS / 50 burst otherwise.
+func ConfigureRateLimits(ctx context.Context, restConfig *rest.Config, qps *float32, burst *int32) {
+	log := logf.FromContext(ctx)
+	if qps != nil && burst != nil {
+		restConfig.QPS, restConfig.Burst = *qps, int(*burst)
+		if *qps > 0 && *qps < 5 {
+			log.Info("WARNING: kubernetesAPIQPS is very low and may slow down cert-manager", "qps", *qps)
+		}
+	} else {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		apfEnabled, err := IsAPFEnabled(probeCtx, restConfig)
+		switch {
+		case err != nil:
+			log.Error(err, "Failed to determine whether API Priority and Fairness is enabled, falling back to client-side rate limiting")
+		case !apfEnabled:
+			log.Info("API Priority and Fairness is not enabled, falling back to client-side rate limiting")
+		}
+		restConfig.QPS, restConfig.Burst = 20, 50
+		if apfEnabled {
+			restConfig.QPS, restConfig.Burst = -1, -1
+		}
+	}
+
+	// Share a single rate limiter between all clients built from restConfig.
+	restConfig.RateLimiter = nil
+	if restConfig.QPS > 0 {
+		restConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(restConfig.QPS, restConfig.Burst)
+	}
+}
+
+// LeaderElectionRESTConfig returns a copy of restConfig without client-side rate
+// limiting, so that lease renewals never compete with reconcilers for tokens.
+func LeaderElectionRESTConfig(restConfig *rest.Config) *rest.Config {
+	restConfig = rest.CopyConfig(restConfig)
+	restConfig.QPS, restConfig.RateLimiter = -1, nil
+	return restConfig
+}
+
+// serverUrl returns the base URL for the cluster based on the supplied config.
+// Host and Version are required. GroupVersion is ignored.
+// Based on `serverURL` from kubernetes-sigs/cli-utils
+func serverURL(config *rest.Config) (*url.URL, error) {
+	// TODO: move the default to secure when the apiserver supports TLS by default
+	// config.Insecure is taken to mean "I want HTTPS but don't bother checking the certs against a CA."
+	hasCA := len(config.CAFile) != 0 || len(config.CAData) != 0
+	hasCert := len(config.CertFile) != 0 || len(config.CertData) != 0
+	defaultTLS := hasCA || hasCert || config.Insecure
+	host := config.Host
+	if host == "" {
+		host = "localhost"
+	}
+
+	hostURL, _, err := rest.DefaultServerURL(host, config.APIPath, schema.GroupVersion{}, defaultTLS)
+	return hostURL, err
+}
+
+// Based on `IsEnabled` from kubernetes-sigs/cli-utils
+func IsAPFEnabled(ctx context.Context, config *rest.Config) (bool, error) {
+	tcfg, err := config.TransportConfig()
+	if err != nil {
+		return false, fmt.Errorf("building transport config: %w", err)
+	}
+	rt, err := transport.New(tcfg)
+	if err != nil {
+		return false, fmt.Errorf("building round tripper: %w", err)
+	}
+
+	u, err := serverURL(config)
+	if err != nil {
+		return false, fmt.Errorf("parsing API server host URL: %w", err)
+	}
+
+	u.Path = path.Join(u.Path, "livez/ping")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.String(), nil)
+	if err != nil {
+		return false, fmt.Errorf("building request: %w", err)
+	}
+
+	if config.UserAgent != "" {
+		req.Header.Set("User-Agent", config.UserAgent)
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		return false, fmt.Errorf("making %s request: %w", u.Path, err)
+	}
+
+	if resp.Body != nil {
+		resp.Body.Close()
+	}
+
+	// If the flowcontrol header is present, AP&F is enabled.
+	if value := resp.Header.Get(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID); value != "" {
+		return true, nil
+	}
+
+	return false, nil
 }

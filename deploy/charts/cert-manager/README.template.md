@@ -1070,6 +1070,8 @@ kind: WebhookConfiguration
 # This should be uncommented and set as a default by the chart once
 # the apiVersion of WebhookConfiguration graduates beyond v1alpha1.
 securePort: 10250
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
 # Configure the metrics server for TLS
 # See https://cert-manager.io/docs/devops-tips/prometheus-metrics/#tls
 metricsTLSConfig:
@@ -1605,6 +1607,8 @@ logging:
  format: text
 leaderElectionConfig:
  namespace: kube-system
+kubernetesAPIQPS: 20
+kubernetesAPIBurst: 50
 # Configure the metrics server for TLS
 # See https://cert-manager.io/docs/devops-tips/prometheus-metrics/#tls
 metricsTLSConfig:

@@ -17,6 +17,7 @@ limitations under the License.
 package validation
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -191,6 +192,32 @@ func TestValidateLeaderElectionConfig(t *testing.T) {
 				expErrs = tt.errs(tt.config)
 			}
 			assert.ElementsMatch(t, expErrs, errList)
+		})
+	}
+}
+
+func TestValidateKubernetesAPIRateLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		qps   *float32
+		burst *int32
+		valid bool
+	}{
+		"unset":                {valid: true},
+		"both -1":              {qps: new(float32(-1)), burst: new(int32(-1)), valid: true},
+		"qps 1, burst 1":       {qps: new(float32(1)), burst: new(int32(1)), valid: true},
+		"qps 1.5, burst 2":     {qps: new(float32(1.5)), burst: new(int32(2)), valid: true},
+		"only qps":             {qps: new(float32(20))},
+		"only burst":           {burst: new(int32(50))},
+		"zero":                 {qps: new(float32(0)), burst: new(int32(0))},
+		"fractional negative":  {qps: new(float32(-0.5)), burst: new(int32(10))},
+		"qps -1, burst 10":     {qps: new(float32(-1)), burst: new(int32(10))},
+		"qps 10, burst -1":     {qps: new(float32(10)), burst: new(int32(-1))},
+		"burst lower than qps": {qps: new(float32(2)), burst: new(int32(1))},
+		"NaN":                  {qps: new(float32(math.NaN())), burst: new(int32(10))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errs := ValidateKubernetesAPIRateLimits(tc.qps, tc.burst, nil)
+			assert.Equal(t, tc.valid, len(errs) == 0, errs)
 		})
 	}
 }

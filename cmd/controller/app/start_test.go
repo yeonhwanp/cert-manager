@@ -190,6 +190,35 @@ ingressShimConfig: {}
 				cc.IngressShimConfig.ExtraCertificateAnnotations = []string{"venafi.cert-manager.io/custom-fields"}
 			}),
 		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=25"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(25))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=0"}
+			},
+			expError: true,
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=invalid"}
+			},
+			expError: true,
+		},
 	}
 
 	for i, tc := range tests {

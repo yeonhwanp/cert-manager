@@ -18,6 +18,9 @@ package metrics
 
 import (
 	"fmt"
+	"net"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 	fakeclock "k8s.io/utils/clock/testing"
 
 	acmemeta "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
@@ -141,4 +145,19 @@ certmanager_certificate_challenge_status{domain="example.com",name="test-challen
 			)
 		})
 	}
+}
+
+func Test_restClientRateLimiterLatency(t *testing.T) {
+	m := New(testr.New(t), fakeclock.NewFakeClock(time.Now()))
+	host := fmt.Sprintf("%d.example.com", time.Now().UnixNano())
+	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: host}, time.Second)
+	clientmetrics.RequestResult.Increment(t.Context(), "200", "GET", host)
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	defer ln.Close()
+	rec := httptest.NewRecorder()
+	m.NewServer(ln).Handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/metrics", nil))
+	assert.Contains(t, rec.Body.String(), fmt.Sprintf(`rest_client_rate_limiter_duration_seconds_count{host=%q,verb="GET"} 1`, host))
+	assert.NotContains(t, rec.Body.String(), "rest_client_requests_total")
 }

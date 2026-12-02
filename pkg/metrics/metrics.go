@@ -29,13 +29,16 @@ package metrics
 import (
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 	"k8s.io/utils/clock"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/cert-manager/cert-manager/internal/buildinfo"
 	cmcollectors "github.com/cert-manager/cert-manager/internal/collectors"
@@ -51,6 +54,16 @@ const (
 	prometheusMetricsServerWriteTimeout   = 8 * time.Second
 	prometheusMetricsServerMaxHeaderBytes = 1 << 20 // 1 MiB
 )
+
+// rateLimiterLatency exposes client-go's client-side rate limiter latency metric.
+// controller-runtime owns client-go's global metrics adapter, so the metric is
+// gathered from the controller-runtime registry.
+var rateLimiterLatency = prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+	mfs, err := ctrlmetrics.Registry.Gather()
+	return slices.DeleteFunc(mfs, func(mf *dto.MetricFamily) bool {
+		return mf.GetName() != "rest_client_rate_limiter_duration_seconds"
+	}), err
+})
 
 // Metrics is designed to be a shared object for updating the metrics exposed
 // by cert-manager
@@ -197,6 +210,8 @@ func New(log logr.Logger, c clock.Clock) *Metrics {
 		)
 	)
 
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
+
 	// Create Registry and register the recommended collectors
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(
@@ -276,7 +291,7 @@ func (m *Metrics) NewServer(ln net.Listener) *http.Server {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}))
+	mux.Handle("/metrics", promhttp.HandlerFor(prometheus.Gatherers{m.registry, rateLimiterLatency}, promhttp.HandlerOpts{}))
 
 	server := &http.Server{
 		Addr:           ln.Addr().String(),

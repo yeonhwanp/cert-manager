@@ -27,6 +27,7 @@ import (
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
 	"github.com/cert-manager/cert-manager/internal/apis/config/shared"
 	"github.com/cert-manager/cert-manager/internal/buildinfo"
+	"github.com/cert-manager/cert-manager/internal/kube"
 	cmscheme "github.com/cert-manager/cert-manager/pkg/client/clientset/versioned/scheme"
 	"github.com/cert-manager/cert-manager/pkg/controller/cainjector"
 	logf "github.com/cert-manager/cert-manager/pkg/logs"
@@ -69,12 +70,14 @@ const (
 // build info metric there once, when the package is loaded.
 func init() {
 	ctrlmetrics.Registry.MustRegister(buildinfo.NewCollector())
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
 }
 
 func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
 	restConfig := util.RestConfigWithUserAgent(ctrl.GetConfigOrDie(), "cainjector")
+	kube.ConfigureRateLimits(ctx, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst)
 
 	var defaultNamespaces map[string]cache.Config
 	if opts.Namespace != "" {
@@ -148,6 +151,7 @@ func Run(opts *config.CAInjectorConfiguration, ctx context.Context) error {
 				},
 			},
 			LeaderElection:                opts.LeaderElectionConfig.Enabled,
+			LeaderElectionConfig:          kube.LeaderElectionRESTConfig(restConfig),
 			LeaderElectionNamespace:       opts.LeaderElectionConfig.Namespace,
 			LeaderElectionID:              "cert-manager-cainjector-leader-election",
 			LeaderElectionReleaseOnCancel: true,

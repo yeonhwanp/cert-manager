@@ -17,6 +17,8 @@ limitations under the License.
 package validation
 
 import (
+	"math"
+
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	shared "github.com/cert-manager/cert-manager/internal/apis/config/shared"
@@ -71,4 +73,23 @@ func ValidateLeaderElectionConfig(leaderElectionConfig *shared.LeaderElectionCon
 	}
 
 	return allErrors
+}
+
+// ValidateKubernetesAPIRateLimits accepts unset values, -1 for both, or qps >= 1 with burst >= qps.
+func ValidateKubernetesAPIRateLimits(qps *float32, burst *int32, fldPath *field.Path) field.ErrorList {
+	switch {
+	case qps == nil && burst == nil:
+		return nil
+	case qps == nil:
+		return field.ErrorList{field.Required(fldPath.Child("kubernetesAPIQPS"), "must be set when kubernetesAPIBurst is set")}
+	case burst == nil:
+		return field.ErrorList{field.Required(fldPath.Child("kubernetesAPIBurst"), "must be set when kubernetesAPIQPS is set")}
+	case *qps == -1 && *burst == -1:
+		return nil
+	case !(*qps >= 1) || math.IsInf(float64(*qps), 1):
+		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIQPS"), *qps, "must be -1 together with kubernetesAPIBurst, or >= 1")}
+	case float32(*burst) < *qps:
+		return field.ErrorList{field.Invalid(fldPath.Child("kubernetesAPIBurst"), *burst, "must be greater than or equal to kubernetesAPIQPS")}
+	}
+	return nil
 }
