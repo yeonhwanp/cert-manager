@@ -20,16 +20,20 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"reflect"
 	"testing"
+	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/webhook"
 	"github.com/cert-manager/cert-manager/internal/pem"
 	"github.com/cert-manager/cert-manager/pkg/webhook/options"
 	"github.com/go-logr/logr"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 func testCmdCommand(t *testing.T, tempDir string, yaml string, args func(string) []string) (*config.WebhookConfiguration, error) {
@@ -179,6 +183,38 @@ logging:
 				cc.Logging.Format = "text"
 			}),
 		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=20", "--kube-api-burst=50"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.WebhookConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=50"}
+			},
+			expError: true,
+		},
+		{
+			yaml: `
+apiVersion: webhook.config.cert-manager.io/v1alpha1
+kind: WebhookConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=25"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.WebhookConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(25))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
 	}
 
 	for i, tc := range tests {
@@ -292,4 +328,20 @@ func TestConfigurePEMSizeLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
+	clientmetrics.RateLimiterLatency.Observe(t.Context(), "POST", url.URL{Host: "webhook-test.local:6443"}, 10*time.Millisecond)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("failed gathering metrics: %v", err)
+	}
+
+	for _, mf := range families {
+		if mf.GetName() == "rest_client_rate_limiter_duration_seconds" {
+			return
+		}
+	}
+	t.Fatal("expected rest_client_rate_limiter_duration_seconds metric to be registered on controller-runtime registry")
 }

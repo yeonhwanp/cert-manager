@@ -20,13 +20,27 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
+	"github.com/go-logr/logr/testr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	flowcontrolapi "k8s.io/api/flowcontrol/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/cert-manager/cert-manager/cainjector-binary/app/options"
 )
@@ -177,6 +191,38 @@ logging:
 				cc.Logging.Format = "text"
 			}),
 		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=20", "--kube-api-burst=50"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.CAInjectorConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=50"}
+			},
+			expError: true,
+		},
+		{
+			yaml: `
+apiVersion: cainjector.config.cert-manager.io/v1alpha1
+kind: CAInjectorConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=25"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.CAInjectorConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(25))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
 	}
 
 	for i, tc := range tests {
@@ -198,4 +244,107 @@ logging:
 			}
 		})
 	}
+}
+
+func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
+	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: "cainjector-test.local:6443"}, 10*time.Millisecond)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("failed gathering metrics: %v", err)
+	}
+
+	for _, mf := range families {
+		if mf.GetName() == "rest_client_rate_limiter_duration_seconds" {
+			return
+		}
+	}
+	t.Fatal("expected rest_client_rate_limiter_duration_seconds metric to be registered on controller-runtime registry")
+}
+
+func TestConfigureRESTConfigsAndManagerOptions(t *testing.T) {
+	t.Run("auto mode with APF enabled disables reconciler rate limiting and isolates leader election", func(t *testing.T) {
+		var probeCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probeCount.Add(1)
+			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		opts, err := options.NewCAInjectorConfiguration()
+		require.NoError(t, err)
+
+		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), probeCount.Load())
+		assert.Equal(t, float32(-1), restCfg.QPS)
+		assert.Equal(t, -1, restCfg.Burst)
+		assert.Nil(t, restCfg.RateLimiter)
+		require.NotNil(t, leaderCfg.RateLimiter)
+
+		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
+		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
+	})
+
+	t.Run("auto mode with APF disabled falls back to 20/50 even when base starts at -1", func(t *testing.T) {
+		var probeCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probeCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		opts, err := options.NewCAInjectorConfiguration()
+		require.NoError(t, err)
+
+		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), probeCount.Load())
+		assert.Equal(t, float32(20), restCfg.QPS)
+		assert.Equal(t, 50, restCfg.Burst)
+		require.NotNil(t, restCfg.RateLimiter)
+		require.NotNil(t, leaderCfg.RateLimiter)
+		assert.NotSame(t, restCfg.RateLimiter, leaderCfg.RateLimiter)
+
+		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
+		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
+	})
+
+	t.Run("explicit limits honored despite APF header and skip probe", func(t *testing.T) {
+		var probeCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probeCount.Add(1)
+			w.Header().Set(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID, "apf-uid")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		opts, err := options.NewCAInjectorConfiguration()
+		require.NoError(t, err)
+		opts.KubernetesAPIQPS = new(float32(12))
+		opts.KubernetesAPIBurst = new(int32(24))
+
+		restCfg, leaderCfg, err := configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: srv.URL, QPS: -1}, opts)
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), probeCount.Load())
+		assert.Equal(t, float32(12), restCfg.QPS)
+		assert.Equal(t, 24, restCfg.Burst)
+		require.NotNil(t, restCfg.RateLimiter)
+		require.NotNil(t, leaderCfg.RateLimiter)
+		assert.NotSame(t, restCfg.RateLimiter, leaderCfg.RateLimiter)
+
+		mgrOpts := buildManagerOptions(opts, runtime.NewScheme(), leaderCfg, metricsserver.Options{})
+		assert.Same(t, leaderCfg, mgrOpts.LeaderElectionConfig)
+	})
+
+	t.Run("invalid rate limits return an error", func(t *testing.T) {
+		opts, err := options.NewCAInjectorConfiguration()
+		require.NoError(t, err)
+		opts.KubernetesAPIQPS = new(float32(0))
+		opts.KubernetesAPIBurst = new(int32(10))
+
+		_, _, err = configureRESTConfigs(t.Context(), testr.New(t), &rest.Config{Host: "http://127.0.0.1:1"}, opts)
+		assert.Error(t, err)
+	})
 }

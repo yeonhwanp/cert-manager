@@ -20,14 +20,23 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/controller"
+	"github.com/cert-manager/cert-manager/pkg/metrics"
 	"github.com/go-logr/logr"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 	logsapi "k8s.io/component-base/logs/api/v1"
+	"k8s.io/utils/clock"
 
 	"github.com/cert-manager/cert-manager/controller-binary/app/options"
 )
@@ -190,6 +199,70 @@ ingressShimConfig: {}
 				cc.IngressShimConfig.ExtraCertificateAnnotations = []string{"venafi.cert-manager.io/custom-fields"}
 			}),
 		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=20", "--kube-api-burst=50"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(20))
+				cc.KubernetesAPIBurst = new(int32(50))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=-1", "--kube-api-burst=-1"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(-1))
+				cc.KubernetesAPIBurst = new(int32(-1))
+			}),
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=0", "--kube-api-burst=50"}
+			},
+			expError: true,
+		},
+		{
+			yaml: ``,
+			args: func(tempFilePath string) []string {
+				return []string{"--kube-api-qps=20"}
+			},
+			expError: true,
+		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(15))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
+		{
+			yaml: `
+apiVersion: controller.config.cert-manager.io/v1alpha1
+kind: ControllerConfiguration
+kubernetesAPIQPS: 15
+kubernetesAPIBurst: 30
+`,
+			args: func(tempFilePath string) []string {
+				return []string{"--config=" + tempFilePath, "--kube-api-qps=25"}
+			},
+			expConfig: configFromDefaults(func(tempDir string, cc *config.ControllerConfiguration) {
+				cc.KubernetesAPIQPS = new(float32(25))
+				cc.KubernetesAPIBurst = new(int32(30))
+			}),
+		},
 	}
 
 	for i, tc := range tests {
@@ -285,5 +358,35 @@ func TestConfigurePEMSizeLimits(t *testing.T) {
 				t.Errorf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+func TestRateLimiterLatencyMetricRegistered(t *testing.T) {
+	m := metrics.New(logr.Discard(), clock.RealClock{})
+
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed listening: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srv := m.NewServer(ln)
+
+	clientmetrics.RateLimiterLatency.Observe(t.Context(), "GET", url.URL{Host: "controller-test.local:6443"}, 15*time.Millisecond)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rec.Code)
+	}
+	body, err := io.ReadAll(rec.Body)
+	if err != nil {
+		t.Fatalf("failed reading metrics response: %v", err)
+	}
+	if !strings.Contains(string(body), `rest_client_rate_limiter_duration_seconds_count{host="controller-test.local:6443",verb="GET"} 1`) {
+		t.Fatalf("expected rest_client_rate_limiter_duration_seconds metric in /metrics output, got:\n%s", string(body))
 	}
 }

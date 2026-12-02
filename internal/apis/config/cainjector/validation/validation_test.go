@@ -73,6 +73,31 @@ func TestValidateCAInjectorConfiguration(t *testing.T) {
 				}
 			},
 		},
+		{
+			"with valid explicit rate limits",
+			&config.CAInjectorConfiguration{
+				Logging: logsapi.LoggingConfiguration{
+					Format: "text",
+				},
+				KubernetesAPIQPS:   new(float32(20)),
+				KubernetesAPIBurst: new(int32(50)),
+			},
+			nil,
+		},
+		{
+			"with half-set rate limits rejected",
+			&config.CAInjectorConfiguration{
+				Logging: logsapi.LoggingConfiguration{
+					Format: "text",
+				},
+				KubernetesAPIQPS: new(float32(20)),
+			},
+			func(cc *config.CAInjectorConfiguration) field.ErrorList {
+				return field.ErrorList{
+					field.Required(field.NewPath("kubernetesAPIBurst"), "must be set when kubernetesAPIQPS is set"),
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

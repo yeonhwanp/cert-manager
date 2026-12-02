@@ -22,6 +22,7 @@ import (
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/cainjector"
 	configscheme "github.com/cert-manager/cert-manager/internal/apis/config/cainjector/scheme"
+	cmdutil "github.com/cert-manager/cert-manager/internal/cmd/util"
 	configv1alpha1 "github.com/cert-manager/cert-manager/pkg/apis/config/cainjector/v1alpha1"
 	logf "github.com/cert-manager/cert-manager/pkg/logs"
 	utilfeature "github.com/cert-manager/cert-manager/pkg/util/feature"
@@ -61,6 +62,7 @@ func NewCAInjectorConfiguration() (*config.CAInjectorConfiguration, error) {
 func AddConfigFlags(fs *pflag.FlagSet, c *config.CAInjectorConfiguration) {
 	fs.StringVar(&c.KubeConfig, "kubeconfig", c.KubeConfig, ""+
 		"Paths to a kubeconfig. Only required if out-of-cluster.")
+	cmdutil.AddKubernetesAPIRateLimitFlags(fs, &c.KubernetesAPIQPS, &c.KubernetesAPIBurst)
 	fs.StringVar(&c.Namespace, "namespace", c.Namespace, ""+
 		"If set, this limits the scope of cainjector to a single namespace. "+
 		"If set, cainjector will not update resources with certificates outside of the "+

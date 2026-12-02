@@ -18,22 +18,16 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"path"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	flowcontrolapi "k8s.io/api/flowcontrol/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -44,8 +38,6 @@ import (
 	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/transport"
-	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/clock"
 	gwapi "sigs.k8s.io/gateway-api/apis/v1"
 	gwclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
@@ -146,12 +138,15 @@ type ContextOptions struct {
 	// and authenticate to the API server.
 	Kubeconfig string
 
-	// Kubernetes API QPS is the value of the maximum QPS to the API server from
-	// clients.
-	KubernetesAPIQPS float32
+	// KubernetesAPIQPS is the optional maximum QPS to the API server from
+	// reconciler clients. When nil (along with KubernetesAPIBurst), client-side
+	// rate limiting is disabled when AP&F is detected and falls back to 20/50
+	// otherwise.
+	KubernetesAPIQPS *float32
 
-	// KubernetesAPIBurst is the value of the Maximum burst for throttle.
-	KubernetesAPIBurst int
+	// KubernetesAPIBurst is the optional maximum burst for throttle. Must be
+	// set together with KubernetesAPIQPS.
+	KubernetesAPIBurst *int32
 
 	// Namespace is the namespace to operate within.
 	// If unset, operates on all namespaces
@@ -271,8 +266,16 @@ type SchedulerOptions struct {
 // configured with a User Agent built from the component name.
 type ContextFactory struct {
 	// baseRestConfig is the base Kubernetes REST config that can authenticate to
-	// the Kubernetes API server.
+	// the Kubernetes API server for reconcilers.
 	baseRestConfig *rest.Config
+
+	// leaderElectionRestConfig is a copy of baseRestConfig with its own private
+	// rate limiter budget so lease renewals cannot be starved by reconcilers.
+	leaderElectionRestConfig *rest.Config
+
+	// eventRestConfig is a copy of baseRestConfig with an independent rate
+	// limiter budget for event recording sinks.
+	eventRestConfig *rest.Config
 
 	// log is the factory logger which is used to construct event broadcasters.
 	log logr.Logger
@@ -283,8 +286,9 @@ type ContextFactory struct {
 
 // NewContextFactory builds a ContextFactory that builds controller Contexts
 // that have been configured for that components User Agent.
-// All resulting Context's and clients contain the same RateLimiter and
-// corresponding QPS and Burst buckets.
+// All resulting reconciler Contexts share the same RateLimiter when client-side
+// rate limiting is active, while leader election and event recording use
+// independent budgets.
 func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactory, error) {
 	// Load the users Kubernetes config
 	restConfig, err := kube.BuildClientConfig(opts.APIServerHost, opts.Kubeconfig)
@@ -294,38 +298,15 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 	restConfig = util.RestConfigWithUserAgent(restConfig)
 	log := logf.FromContext(ctx)
 
-	const apfProbeTimeout = 5 * time.Second
-	apfProbeCtx, cancel := context.WithTimeout(ctx, apfProbeTimeout)
-	defer cancel()
-
-	apfEnabled, err := isAPFEnabled(apfProbeCtx, restConfig)
-	if err != nil {
-		log.Error(err, "Failed to determine whether API Priority and Fairness is enabled, falling back to client-side rate limiting")
-		apfEnabled = false
+	if err := kube.ConfigureRateLimits(ctx, log, restConfig, opts.KubernetesAPIQPS, opts.KubernetesAPIBurst); err != nil {
+		return nil, err
 	}
 
-	if apfEnabled {
-		restConfig.QPS = -1
-		restConfig.Burst = -1
-	} else {
-		restConfig.QPS = opts.KubernetesAPIQPS
-		restConfig.Burst = opts.KubernetesAPIBurst
-		// Construct a single RateLimiter used across all built Context's clients.
-		// Adapted from
-		// https://github.com/kubernetes/client-go/blob/v0.23.3/kubernetes/clientset.go#L431-L435
-		if restConfig.RateLimiter == nil && restConfig.QPS >= 0 {
-			if restConfig.QPS == 0 {
-				restConfig.QPS = rest.DefaultQPS // 5
-			}
-			if restConfig.Burst == 0 {
-				restConfig.Burst = rest.DefaultBurst // 10
-			}
-			if restConfig.Burst <= 0 {
-				return nil, errors.New("burst is required to be greater than 0 when RateLimiter is not set and QPS is set to greater than 0")
-			}
-			restConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(restConfig.QPS, restConfig.Burst)
-		}
-	}
+	leaderElectionRestConfig := kube.LeaderElectionRESTConfig(restConfig)
+	eventRestConfig := kube.EventRecordingRESTConfig(restConfig)
+
+	clock := clock.RealClock{}
+	metrics := metrics.New(log, clock)
 
 	clients, err := buildClients(restConfig, opts)
 	if err != nil {
@@ -356,12 +337,11 @@ func NewContextFactory(ctx context.Context, opts ContextOptions) (*ContextFactor
 
 	gwSharedInformerFactory := gwinformers.NewSharedInformerFactoryWithOptions(clients.gwClient, resyncPeriod, gwinformers.WithNamespace(opts.Namespace))
 
-	clock := clock.RealClock{}
-	metrics := metrics.New(log, clock)
-
 	return &ContextFactory{
-		baseRestConfig: restConfig,
-		log:            log,
+		baseRestConfig:           restConfig,
+		leaderElectionRestConfig: leaderElectionRestConfig,
+		eventRestConfig:          eventRestConfig,
+		log:                      log,
 		ctx: &Context{
 			RootContext:                            ctx,
 			KubeSharedInformerFactory:              kubeSharedInformerFactory,
@@ -395,15 +375,12 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 		return nil, err
 	}
 
-	// Create event broadcaster.
-	// Add cert-manager types to the default Kubernetes Scheme so Events can be
-	// logged properly.
-
-	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
-	eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: clients.kubeClient.CoreV1().Events("")})
-	recorder := eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: util.PrefixFromUserAgent(restConfig.UserAgent)})
+	// Create event broadcaster backed by its own rate limiter budget so event
+	// storms and reconciler traffic cannot starve each other.
+	recorder, err := c.buildEventRecorder(scheme, component...)
+	if err != nil {
+		return nil, err
+	}
 
 	ctx := *c.ctx
 	ctx.FieldManager = util.PrefixFromUserAgent(restConfig.UserAgent)
@@ -415,6 +392,51 @@ func (c *ContextFactory) Build(component ...string) (*Context, error) {
 	ctx.Recorder = recorder
 
 	return &ctx, nil
+}
+
+// BuildLeaderElection builds a Context for leader election whose Kubernetes
+// client uses its own private rate limiter budget, isolated from reconciler
+// traffic.
+func (c *ContextFactory) BuildLeaderElection() (*Context, error) {
+	restConfig := util.RestConfigWithUserAgent(c.leaderElectionRestConfig, "leader-election")
+
+	scheme := runtime.NewScheme()
+	utilruntime.Must(kscheme.AddToScheme(scheme))
+	utilruntime.Must(cmscheme.AddToScheme(scheme))
+	utilruntime.Must(gwscheme.AddToScheme(scheme))
+
+	kubeClient, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("error creating leader election kubernetes client: %w", err)
+	}
+
+	recorder, err := c.buildEventRecorder(scheme, "leader-election")
+	if err != nil {
+		return nil, err
+	}
+
+	ctx := *c.ctx
+	ctx.FieldManager = util.PrefixFromUserAgent(restConfig.UserAgent)
+	ctx.RESTConfig = restConfig
+	ctx.Scheme = scheme
+	ctx.Client = kubeClient
+	ctx.Recorder = recorder
+
+	return &ctx, nil
+}
+
+func (c *ContextFactory) buildEventRecorder(scheme *runtime.Scheme, component ...string) (record.EventRecorder, error) {
+	eventRestConfig := util.RestConfigWithUserAgent(c.eventRestConfig, component...)
+	eventClient, err := clientv1.NewForConfig(eventRestConfig)
+	if err != nil {
+		return nil, fmt.Errorf("error creating event client: %w", err)
+	}
+
+	c.log.V(logf.DebugLevel).Info("creating event broadcaster")
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartLogging(logf.WithInfof(c.log.V(logf.DebugLevel)).Infof)
+	eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: eventClient.Events("")})
+	return eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: util.PrefixFromUserAgent(eventRestConfig.UserAgent)}), nil
 }
 
 // contextClients is a helper struct containing API clients.
@@ -495,66 +517,4 @@ func buildClients(restConfig *rest.Config, opts ContextOptions) (contextClients,
 	}
 
 	return contextClients{kubeClient, cmClient, gwClient, metadataOnlyClient, gatewayAvailable}, nil
-}
-
-// serverUrl returns the base URL for the cluster based on the supplied config.
-// Host and Version are required. GroupVersion is ignored.
-// Based on `serverURL` from kubernetes-sigs/cli-utils
-func serverURL(config *rest.Config) (*url.URL, error) {
-	// TODO: move the default to secure when the apiserver supports TLS by default
-	// config.Insecure is taken to mean "I want HTTPS but don't bother checking the certs against a CA."
-	hasCA := len(config.CAFile) != 0 || len(config.CAData) != 0
-	hasCert := len(config.CertFile) != 0 || len(config.CertData) != 0
-	defaultTLS := hasCA || hasCert || config.Insecure
-	host := config.Host
-	if host == "" {
-		host = "localhost"
-	}
-
-	hostURL, _, err := rest.DefaultServerURL(host, config.APIPath, schema.GroupVersion{}, defaultTLS)
-	return hostURL, err
-}
-
-// Based on `IsEnabled` from kubernetes-sigs/cli-utils
-func isAPFEnabled(ctx context.Context, config *rest.Config) (bool, error) {
-	tcfg, err := config.TransportConfig()
-	if err != nil {
-		return false, fmt.Errorf("building transport config: %w", err)
-	}
-	rt, err := transport.New(tcfg)
-	if err != nil {
-		return false, fmt.Errorf("building round tripper: %w", err)
-	}
-
-	u, err := serverURL(config)
-	if err != nil {
-		return false, fmt.Errorf("parsing API server host URL: %w", err)
-	}
-
-	u.Path = path.Join(u.Path, "livez/ping")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.String(), nil)
-	if err != nil {
-		return false, fmt.Errorf("building request: %w", err)
-	}
-
-	if config.UserAgent != "" {
-		req.Header.Set("User-Agent", config.UserAgent)
-	}
-
-	resp, err := rt.RoundTrip(req)
-	if err != nil {
-		return false, fmt.Errorf("making %s request: %w", u.Path, err)
-	}
-
-	if resp.Body != nil {
-		resp.Body.Close()
-	}
-
-	// If the flowcontrol header is present, AP&F is enabled.
-	if value := resp.Header.Get(flowcontrolapi.ResponseHeaderMatchedFlowSchemaUID); value != "" {
-		return true, nil
-	}
-
-	return false, nil
 }

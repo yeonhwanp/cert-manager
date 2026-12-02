@@ -31,6 +31,15 @@ type CAInjectorConfiguration struct {
 	// Paths to a kubeconfig. Only required if out-of-cluster.
 	KubeConfig string
 
+	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
+	// When nil (along with KubernetesAPIBurst), client-side rate limiting is
+	// determined automatically via API Priority and Fairness detection.
+	KubernetesAPIQPS *float32
+
+	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver.
+	// Must be set together with KubernetesAPIQPS.
+	KubernetesAPIBurst *int32
+
 	// If set, this limits the scope of cert-manager to a single namespace and
 	// ClusterIssuers are disabled. If not specified, all namespaces will be
 	// watched

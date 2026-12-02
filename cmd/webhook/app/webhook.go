@@ -34,9 +34,14 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/webhook/options"
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 const componentWebhook = "webhook"
+
+func init() {
+	ctrlmetrics.RegisterRESTClientMetrics(ctrlmetrics.MetricRateLimiterLatency)
+}
 
 func NewServerCommand(ctx context.Context) *cobra.Command {
 	return newServerCommand(
@@ -51,7 +56,7 @@ func NewServerCommand(ctx context.Context) *cobra.Command {
 				return fmt.Errorf("failed to configure PEM size limits: %w", err)
 			}
 
-			srv, err := cmwebhook.NewCertManagerWebhookServer(log, *webhookConfig)
+			srv, err := cmwebhook.NewCertManagerWebhookServer(ctx, log, *webhookConfig)
 			if err != nil {
 				return err
 			}

@@ -34,6 +34,7 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/healthz"
 	dnsutil "github.com/cert-manager/cert-manager/pkg/issuer/acme/dns/util"
 	logf "github.com/cert-manager/cert-manager/pkg/logs"
+	"github.com/cert-manager/cert-manager/pkg/metrics"
 	"github.com/cert-manager/cert-manager/pkg/server"
 	"github.com/cert-manager/cert-manager/pkg/server/tls"
 	"github.com/cert-manager/cert-manager/pkg/server/tls/authority"
@@ -64,6 +65,10 @@ const (
 	//   https://github.com/kubernetes-sigs/controller-runtime/blob/1ea2be573f7887a9fbd766e9a921c5af344da6eb/pkg/internal/httpserver/server.go#L14
 	defaultReadHeaderTimeout = 32 * time.Second
 )
+
+func init() {
+	metrics.RegisterClientGoMetrics()
+}
 
 func Run(rootCtx context.Context, opts *config.ControllerConfiguration) error {
 	rootCtx, cancelContext := context.WithCancel(rootCtx)
@@ -191,7 +196,7 @@ func Run(rootCtx context.Context, opts *config.ControllerConfiguration) error {
 	if opts.LeaderElectionConfig.Enabled {
 		g.Go(func() error {
 			log.V(logf.InfoLevel).Info("starting leader election")
-			ctx, err := ctxFactory.Build("leader-election")
+			ctx, err := ctxFactory.BuildLeaderElection()
 			if err != nil {
 				return err
 			}

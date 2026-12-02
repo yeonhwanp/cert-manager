@@ -24,6 +24,7 @@ import (
 
 	config "github.com/cert-manager/cert-manager/internal/apis/config/webhook"
 	configscheme "github.com/cert-manager/cert-manager/internal/apis/config/webhook/scheme"
+	cmdutil "github.com/cert-manager/cert-manager/internal/cmd/util"
 	configv1alpha1 "github.com/cert-manager/cert-manager/pkg/apis/config/webhook/v1alpha1"
 	logf "github.com/cert-manager/cert-manager/pkg/logs"
 	utilfeature "github.com/cert-manager/cert-manager/pkg/util/feature"
@@ -74,6 +75,7 @@ func AddConfigFlags(fs *pflag.FlagSet, c *config.WebhookConfiguration) {
 	fs.StringVar(&c.APIServerHost, "api-server-host", c.APIServerHost, ""+
 		"Optional apiserver host address to connect to. If not specified, autoconfiguration "+
 		"will be attempted.")
+	cmdutil.AddKubernetesAPIRateLimitFlags(fs, &c.KubernetesAPIQPS, &c.KubernetesAPIBurst)
 	fs.BoolVar(&c.EnablePprof, "enable-profiling", c.EnablePprof, ""+
 		"Enable profiling for webhook.")
 	fs.BoolVar(&c.EnableClientVerification, "enable-client-verification", c.EnableClientVerification, ""+

@@ -50,6 +50,15 @@ type WebhookConfiguration struct {
 	// Deprecated: use `kubeConfig` instead.
 	APIServerHost string
 
+	// Indicates the maximum queries-per-second requests to the Kubernetes apiserver.
+	// When nil (along with KubernetesAPIBurst), client-side rate limiting is
+	// determined automatically via API Priority and Fairness detection.
+	KubernetesAPIQPS *float32
+
+	// The maximum burst queries-per-second of requests sent to the Kubernetes apiserver.
+	// Must be set together with KubernetesAPIQPS.
+	KubernetesAPIBurst *int32
+
 	// enablePprof configures whether pprof is enabled.
 	EnablePprof bool
 
